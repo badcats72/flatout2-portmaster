@@ -219,6 +219,13 @@ if [ "${FO2_DIRECTINPUT_PAD:-1}" != "0" ] && [ -f "$OPTIONS" ]; then
   if [ -f "$GAMEDIR/pad/am$PAD_GUID.dat" ] && [ ! -f "$GAMEDIR/gamedata/Savegame/.pad_bindings_v1" ]; then
     [ -f "$BINDINGS" ] && cp -f "$BINDINGS" "$BINDINGS.before-2.0"
     cp -f "$GAMEDIR/pad/am$PAD_GUID.dat" "$BINDINGS" && touch "$GAMEDIR/gamedata/Savegame/.pad_bindings_v1"
+    touch "$GAMEDIR/gamedata/Savegame/.pad_bindings_v2"
+  fi
+  # The bindings follow the PlayStation 2 release: look back on L1 and the player list on L2 (the pad's buttons 4 and
+  # 10). Installed once over the earlier ones (kept as .before-ps2); FO2_PAD_LAYOUT=pc keeps those.
+  if [ -f "$GAMEDIR/pad/am$PAD_GUID.dat" ] && [ ! -f "$GAMEDIR/gamedata/Savegame/.pad_bindings_v2" ] && [ "${FO2_PAD_LAYOUT:-ps2}" != "pc" ]; then
+    [ -f "$BINDINGS" ] && cp -f "$BINDINGS" "$BINDINGS.before-ps2"
+    cp -f "$GAMEDIR/pad/am$PAD_GUID.dat" "$BINDINGS" && touch "$GAMEDIR/gamedata/Savegame/.pad_bindings_v2"
   fi
 elif [ -f "$OPTIONS" ]; then
   sed -i 's/^\(Settings\.Control\.Controller *= *\)[0-9]*/\10/' "$OPTIONS"

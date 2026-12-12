@@ -191,6 +191,16 @@ static void toggleSwapAbxy() {
     if (FILE* f = std::fopen(kSwapFile, "w")) { std::fputc(swapAbxy() ? '1' : '0', f); std::fclose(f); }
     std::printf("[NFSU2] Buttons A/B and X/Y %s\n", swapAbxy() ? "swapped" : "as mapped");
 }
+// The game's Controller options set the same switch ("Face buttons", guest_runtime.cpp): the request comes from the
+// game thread and is applied here, on the thread that owns the pad state.
+static std::atomic<int> g_swapRequest{-1};
+extern "C" void fo2SetFaceSwapHandlers(void (*set)(int), int (*get)());
+static void requestSwapAbxy(int on) { g_swapRequest.store(on ? 1 : 0); }
+static int currentSwapAbxy() { return swapAbxy() ? 1 : 0; }
+static void applySwapRequest() {
+    const int want = g_swapRequest.exchange(-1);
+    if (want >= 0 && (want == 1) != swapAbxy()) toggleSwapAbxy();
+}
 // Returns true when the button belongs to the Select gate or a Select combo.
 static bool selectHandleButton(uint8_t button, bool down) {
     const auto now = std::chrono::steady_clock::now();
@@ -581,6 +591,7 @@ int main(int argc, char** argv) {
 
     if (std::getenv("NFSU2_VKBD_SHOW")) vkbd::state().visible = true;  // smoke tests: show the overlay
 
+    fo2SetFaceSwapHandlers(requestSwapAbxy, currentSwapAbxy);
     std::printf("[NFSU2] Launching guest executable: %s\n", exePath.c_str());
     g_guestWorker.start(exePath);
 
@@ -597,6 +608,7 @@ int main(int argc, char** argv) {
             break;
         }
         auto frameStart = std::chrono::steady_clock::now();
+        applySwapRequest();
 
         // NFSU2_KEY_SCRIPT="start;frame:key[:frames],..." (smoke tests): from frame `start` on, the automatic menu
         // navigation stops and only these key taps reach the game (key: enter esc up down left right space tab,
