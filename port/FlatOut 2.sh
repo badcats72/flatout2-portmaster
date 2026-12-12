@@ -212,8 +212,10 @@ fi
 # bindings (pad/am<guid>.dat) are installed once: a remap made later in the game's Controls menu is kept.
 # FO2_DIRECTINPUT_PAD=0 goes back to the keyboard of 1.x (digital steering).
 PAD_GUID=444956444950000000000000028e045e
-if [ "${FO2_DIRECTINPUT_PAD:-1}" != "0" ] && [ -f "$OPTIONS" ]; then
-  sed -i -e 's/^\(Settings\.Control\.Controller *= *\)[0-9]*/\11/' \
+# A fresh install has no options.cfg until the game writes it: the bindings go in anyway, and the runtime selects
+# the gamepad itself for that first session.
+if [ "${FO2_DIRECTINPUT_PAD:-1}" != "0" ]; then
+  [ -f "$OPTIONS" ] && sed -i -e 's/^\(Settings\.Control\.Controller *= *\)[0-9]*/\11/' \
          -e "s/^\(Settings\.Control\.ControllerGuid *= *\).*/\1\"$PAD_GUID\"/" "$OPTIONS"
   BINDINGS="$GAMEDIR/gamedata/Savegame/am$PAD_GUID.dat"
   if [ -f "$GAMEDIR/pad/am$PAD_GUID.dat" ] && [ ! -f "$GAMEDIR/gamedata/Savegame/.pad_bindings_v1" ]; then
