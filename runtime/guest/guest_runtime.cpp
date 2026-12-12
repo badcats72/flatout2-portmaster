@@ -1542,7 +1542,121 @@ static void* fo2OpenSpyGameId() {
     return nullptr;
 }
 
+// The port's own options, in the game's menus (FO2_PORT_OPTIONS=0 leaves them as they are): "Frame rate limit"
+// (30 / 60 / 90 / 120) at the end of Game options and "Face buttons" (standard / swapped) in Controller options. The
+// Lua added to OptionsMenu.bed (fo2OptionsMenuScript) reports a choice through GetPaletteColor (hook 0x4622DA) with
+// a number no palette index reaches: 4607890 + 0/1 for the buttons, 4607900 + the limit for the frame rate.
+// The limit applies at once and is kept in frame_cap.txt next to the game (it then wins over the launcher's --cap);
+// the buttons are swapped by the host (main.cpp, swap_buttons.txt, the same switch as Select + L1).
+static bool fo2PortOptionsEnabled() {
+    static const bool on = [] { const char* e = std::getenv("FO2_PORT_OPTIONS"); return !e || e[0] != '0'; }();
+    return on;
+}
+constexpr uint32_t portSwapCode = 4607890u, portCapCode = 4607900u;
+static constexpr unsigned kPortCaps[4] = {30, 60, 90, 120};
+static void (*fo2FaceSwapSet)(int) = nullptr;
+static int (*fo2FaceSwapGet)() = nullptr;
+extern "C" void fo2SetFaceSwapHandlers(void (*set)(int), int (*get)()) { fo2FaceSwapSet = set; fo2FaceSwapGet = get; }
+
+static bool fo2PortSetting() {
+    const uint32_t code = g_eax;
+    if (code == portSwapCode || code == portSwapCode + 1) {
+        if (fo2FaceSwapSet) fo2FaceSwapSet(int(code - portSwapCode));
+        g_eax = 34;   // a valid palette index for the unused return value
+        return true;
+    }
+    for (unsigned fps : kPortCaps) {
+        if (code != portCapCode + fps) continue;
+        setGuestFrameLimit(fps);
+        if (FILE* f = std::fopen("frame_cap.txt", "w")) { std::fprintf(f, "%u\n", fps); std::fclose(f); }
+        NFS_RUNTIME_LOG(ANDROID_LOG_INFO, "NFSU2", "[FO2] frame rate limit %u FPS (options menu)", fps);
+        g_eax = 34;   // a valid palette index for the unused return value
+        return true;
+    }
+    return false;
+}
+
+// Lua added at the end of OptionsMenu.bed: runs in that chunk, so it sees the file's locals (the option tables,
+// TYPE_VALUE). The items have no Settings entry: their value lives here, set from the runtime's current state.
+static std::string fo2OptionsMenuScript() {
+    const unsigned cap = frameLimit.load(std::memory_order_relaxed);
+    unsigned capIndex = 1;   // 60, also for "uncapped" and other values until the player picks one
+    for (unsigned i = 0; i < 4; ++i) if (kPortCaps[i] == cap) capIndex = i;
+    const int swap = fo2FaceSwapGet ? fo2FaceSwapGet() : 0;
+    char head[128];
+    std::snprintf(head, sizeof head, "\nlocal portCap, portSwap = %u, %d\n", capIndex, swap ? 1 : 0);
+    return head + std::string(R"lua(if PC and menu_options and options_game_pc and options_controller then
+  local W = ConvertToWString
+  local caps = { 30, 60, 90, 120 }
+  local capItem = { title=W("FRAME RATE LIMIT"), type=TYPE_VALUE, category="", setting="",
+    data = { W("30 FPS"), W("60 FPS"), W("90 FPS"), W("120 FPS") } }
+  local swapItem = { title=W("FACE BUTTONS"), type=TYPE_VALUE, category="", setting="",
+    data = { W("Standard"), W("Swapped (A/B, X/Y)") } }
+  table.insert(options_game_pc, 7, capItem)
+  table.insert(options_controller, swapItem)
+  local function bind(item, get, set)
+    local o = item.frame and item.frame.value
+    if not o then return end
+    o.getValue = function(self) return get() end
+    o.setValue = function(self, value) set(value) end
+    o:setTitle()
+  end
+  local init = menu_options.init
+  function menu_options.init(self)
+    init(self)
+    bind(capItem, function() return portCap end, function(v) portCap = v; GetPaletteColor(4607900 + caps[v + 1]) end)
+    bind(swapItem, function() return portSwap end, function(v) portSwap = v; GetPaletteColor(4607890 + v) end)
+  end
+end
+)lua");
+}
+
+// Lua added at the end of main.bed: the PC release labels its menus with keyboard keys (Enter, Esc, Delete). They are
+// drawn with the letters printed on the console's buttons instead, from the game's own control_keys.tga (loaded on
+// every platform). The buttons do the same thing on every console, by position (bottom confirms, right goes back,
+// left is the menus' extra action, R1 launches the driver: host/sdl_gamepad.h); only their letters differ.
+// FO2_BUTTON_LABELS: nintendo (default: most handhelds PortMaster runs on, the R36S, RG351, RG34XX: bottom B, right A,
+// left Y, top X), xbox (bottom A, right B, left X, top Y), playstation (cross, circle, square), keys (the PC's keys).
+// The help bar takes the engine's button ids (BUTTON_OK... set here, read when a menu calls GUI:SetHelpButtons);
+// message boxes and lobbies take the images by name (enter_btn...), loaded again from the chosen glyphs.
+static std::string fo2ButtonLabels() {
+    const char* e = std::getenv("FO2_BUTTON_LABELS");
+    const std::string v = e && *e ? e : "nintendo";
+    return v == "xbox" || v == "playstation" || v == "keys" ? v : "nintendo";
+}
+static std::string fo2MainScript() {
+    // main.bed ends with main(), which reads the menus and their images: this runs after it.
+    const std::string labels = fo2ButtonLabels();
+    // confirm (bottom), back (right), extra (left): engine ids and image names
+    const char* ids[3]; const char* glyphs[3];
+    if (labels == "xbox") { ids[0] = "BUTTON_XBOX_A"; ids[1] = "BUTTON_XBOX_B"; ids[2] = "BUTTON_XBOX_X"; glyphs[0] = "xbox_a"; glyphs[1] = "xbox_b"; glyphs[2] = "xbox_x"; }
+    else if (labels == "playstation") { ids[0] = "BUTTON_PS2_CROSS"; ids[1] = "BUTTON_PS2_CIRCLE"; ids[2] = "BUTTON_PS2_SQUARE"; glyphs[0] = "ps2_cross"; glyphs[1] = "ps2_circle"; glyphs[2] = "ps2_square"; }
+    else { ids[0] = "BUTTON_XBOX_B"; ids[1] = "BUTTON_XBOX_A"; ids[2] = "BUTTON_XBOX_Y"; glyphs[0] = "xbox_b"; glyphs[1] = "xbox_a"; glyphs[2] = "xbox_y"; }
+    char text[1400];
+    std::snprintf(text, sizeof text, R"lua(
+if PC and %s and %s and %s then
+  BUTTON_OK = %s
+  BUTTON_BACK = %s
+  BUTTON_EXTRA = %s
+  BUTTON_INFO = %s
+end
+if PC and type(control_keys) == "table" and control_keys.%s and CreateSubImages and LoadResources then
+  pcall(function()
+    local k = control_keys
+    LoadResources(CreateSubImages("control_keys.tga", { enter_btn = k.%s, esc_btn = k.%s,
+      delete_btn = k.%s, ragdoll_btn = k.ps2_r1 }, control_keys_size))
+  end)
+end
+)lua", ids[0], ids[1], ids[2], ids[0], ids[1], ids[2], ids[2], glyphs[0], glyphs[0], glyphs[1], glyphs[2]);
+    return text;
+}
+static bool fo2PadGlyphsEnabled() {
+    static const bool on = fo2ButtonLabels() != "keys";
+    return on;
+}
+
 static void fo2SelectOpenSpyCatalog() {
+    if (fo2PortSetting()) return;
     if (g_eax != openSpySelectPC && g_eax != openSpySelectZoom) return;
     const char* selected = g_eax == openSpySelectPC ? openSpyPC : openSpyZoom;
     if (void* id = fo2OpenSpyGameId()) {
@@ -1620,11 +1734,30 @@ static void fo2MultiplayerMenuScriptRead() {
         const uint32_t file = read32(buffer - 4);
         if (buffer != scriptBuffer || file != scriptFile) remaining = {};
         const std::string_view chunk(static_cast<const char*>(ptr(buffer, count)), count);
+        // FO2_SCRIPT_TRACE=1: the name in each script's header as it is read
+        static const bool trace = [] { const char* e = std::getenv("FO2_SCRIPT_TRACE"); return e && e[0] == '1'; }();
+        if (trace && buffer != scriptBuffer) {
+            const size_t at = chunk.find("--// ");
+            if (at != std::string_view::npos)
+                NFS_RUNTIME_LOG(ANDROID_LOG_INFO, "NFSU2", "[FO2 SCRIPT] %.*s", int(std::min<size_t>(40, chunk.size() - at)), chunk.data() + at);
+        }
+        // The scripts that get an addition, recognised by the name in their header.
+        const std::string* script = nullptr;
         if (chunk.find("--// MultiplayerMenu.bed") != std::string_view::npos && fo2OpenSpyGameId()) {
-            static const std::string script = fo2MultiplayerMenuScript();
+            static const std::string multiplayer = fo2MultiplayerMenuScript();
+            script = &multiplayer;
+        } else if (chunk.find("--// OptionsMenu.bed\r") != std::string_view::npos && fo2PortOptionsEnabled()) {
+            static const std::string options = fo2OptionsMenuScript();
+            script = &options;
+        } else if (chunk.find("--// main.bed\r") != std::string_view::npos && fo2PadGlyphsEnabled()) {
+            static const std::string mainScript = fo2MainScript();
+            script = &mainScript;
+        }
+        if (script) {
+            NFS_RUNTIME_LOG(ANDROID_LOG_INFO, "NFSU2", "[FO2] %zu bytes of Lua added to a menu script", script->size());
             scriptBuffer = buffer;
             scriptFile = file;
-            remaining = script;
+            remaining = *script;
         }
         return;
     }
