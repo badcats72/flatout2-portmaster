@@ -171,6 +171,8 @@ Optional file `ports/flatout2/fo2.env`, one `VARIABLE=value` per line:
 |---|---|
 | `FO2_CAP=30` | Frame rate limit (60 by default). 30 gives a steadier picture on small chips |
 | `FO2_RENDER=640x480` | Render size |
+| `FO2_WIDESCREEN=0` | No shape correction: the picture is 4:3 with black bars on screens of another shape (`FO2_STRETCH=1`: stretched, as before) |
+| `FO2_HUD_EDGES=0` | Race HUD in the 4:3 middle of a wide or square screen instead of at its edges |
 | `FO2_SWAP_ABXY=1` | Start with A/B and X/Y swapped |
 | `FO2_KEEP_SETTINGS=1` | Keep the game's own graphics settings (the launcher otherwise forces the lowest) |
 | `NFSU2_SHOW_FPS=1` | FPS counter on at launch |

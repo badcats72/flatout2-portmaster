@@ -1661,6 +1661,31 @@ static void fo2EngineSoundGuard(){
         else wf(o+at,0.0f);
     }
 }
+// Widescreen, 3D (FO2_WIDESCREEN=0 off). FlatOut 2 gives every camera a horizontal field of view and makes the view's
+// height 3/4 of its width (0x551970 (fov, h/w, near, far): h/w from the video object's aspect pair at 0x69BE18 /
+// 0x69BE1C, 4 and 3). On a render size of another shape that 4:3 view was stretched. Before the function returns
+// (0x5519B0, eax = the frustum: left/right at +0, +4, bottom/top at +8, +0xC, as near-plane extents) left and right
+// are scaled by h/w x the render's width/height: the same height of view, more of the scene at the sides (hor+). The
+// culling uses this frustum too; the screen's projection gets the same shape in the GLES layer (d3d9_gles.cpp,
+// wideScale). On a narrower render size (1:1) the top and bottom are moved out instead. 4:3 is left as it was.
+static bool fo2WidescreenEnabled(){
+    static const bool on=[]{const char* e=std::getenv("FO2_WIDESCREEN");return !e||e[0]!='0';}();
+    return on;
+}
+static void fo2WidenFrustum(){
+    if(!fo2WidescreenEnabled())return;
+    const uint32_t w=renderWidth.load(std::memory_order_relaxed),h=renderHeight.load(std::memory_order_relaxed);
+    if(!w||!h)return;
+    const auto rf=[](uint32_t va){uint32_t raw=read32(va);float v;std::memcpy(&v,&raw,4);return v;};
+    const auto wf=[](uint32_t va,float v){uint32_t raw;std::memcpy(&raw,&v,4);write32(va,raw);};
+    const float k=rf(g_esp+8)*float(w)/float(h);
+    static bool logged=false;
+    if(!logged){logged=true;NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","[FO2] widescreen %ux%u: frustum x%g",w,h,double(k));}
+    if(!(k>0.2f&&k<5.f)||std::fabs(k-1.f)<1e-3f)return;
+    const uint32_t f=g_eax;
+    if(k>1.f){wf(f,rf(f)*k);wf(f+4,rf(f+4)*k);}            // wider: more at the sides
+    else{wf(f+8,rf(f+8)/k);wf(f+0xC,rf(f+0xC)/k);}         // narrower (1:1): more above and below
+}
 extern "C" void recomp_hook(uint32_t va){
     if(va==0x0056C850u){
         lastRacePhysics.store(std::chrono::steady_clock::now().time_since_epoch().count(),std::memory_order_relaxed);physicsSteps.fetch_add(1,std::memory_order_relaxed);
@@ -1683,6 +1708,7 @@ extern "C" void recomp_hook(uint32_t va){
         if(!(e?e[0]=='1':fo2_video_available()!=0))write32(0x8DA61Cu,0);
     }
     else if(va==0x0041A7F0u)fo2EngineSoundGuard();
+    else if(va==0x005519B0u)fo2WidenFrustum();
     else if(va==0x004C8320u)fo2_video_close(g_esi);   // the player (esi) closes its streams
     else if(va==0x00524276u)fo2CameraScriptRead();
     else if(va==0x00524294u)fo2MultiplayerMenuScriptRead();
@@ -1751,6 +1777,7 @@ bool fo2InRace(){
     const bool stepping=last&&std::chrono::steady_clock::now().time_since_epoch().count()-last<int64_t(std::chrono::nanoseconds(std::chrono::milliseconds(300)).count());
     return stepping&&!fo2PauseMenuOpen();
 }
+extern "C" int fo2InRaceC(){return fo2InRace()?1:0;}   // for the D3D9 layer (d3d9_gles.cpp decideWide)
 void setGuestPad(const float axes[6],uint32_t buttons,int hatX,int hatY){
     std::lock_guard<std::mutex> lock(inputMutex);
     for(unsigned i=0;i<6;++i)inputPad.axis[i]=std::max(-1.f,std::min(1.f,axes[i]));
