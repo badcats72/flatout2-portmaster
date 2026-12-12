@@ -28,6 +28,12 @@ fi
 # and the first console for messages.
 [ -z "$ESUDO" ] && [ "$(id -u)" != "0" ] && command -v sudo > /dev/null 2>&1 && ESUDO=sudo
 [ -z "$CUR_TTY" ] && [ -w /dev/tty1 ] && CUR_TTY=/dev/tty1
+# A message for the player: PortMaster's own dialog when it has one (pm_message, funcs.txt), the text console
+# otherwise. On Knulli, CUR_TTY (/dev/tty0) is not on the screen: a missing file made the port quit without a word.
+fo2_say() {
+  if command -v pm_message > /dev/null 2>&1; then pm_message "$1"
+  elif [ -n "$CUR_TTY" ]; then printf "\033c\n%s\n" "$1" > "$CUR_TTY"; fi
+}
 
 SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
 if [ -n "$directory" ] && [ -d "/$directory/ports/flatout2" ]; then
@@ -43,7 +49,7 @@ if [ ! -d "$GAMEDIR" ]; then
 fi
 if ! cd "$GAMEDIR"; then
   echo "FlatOut 2: folder flatout2 not found (looked in $GAMEDIR)" > "$SCRIPT_DIR/flatout2-error.txt"
-  [ -n "$CUR_TTY" ] && printf "\033c\nFlatOut 2: the flatout2 folder was not found.\nPut it next to this launcher or in ports/.\n" > "$CUR_TTY"
+  fo2_say "FlatOut 2: the flatout2 folder was not found. Put it next to this launcher or in ports/."
   sleep 5
   exit 1
 fi
@@ -71,7 +77,7 @@ if [ -z "$EXE" ]; then
 fi
 if [ -z "$EXE" ]; then
   echo "Game files not found: copy the PC game into $GAMEDIR/gamedata/"
-  [ -n "$CUR_TTY" ] && printf "\033c\nFlatOut 2: copy the PC game files into\n%s/gamedata/\n" "$GAMEDIR" > "$CUR_TTY"
+  fo2_say "FlatOut 2: copy the PC game files into $GAMEDIR/gamedata/, then start the port again."
   sleep 5
   exit 1
 fi
@@ -90,7 +96,7 @@ if [ -z "$(find gamedata -maxdepth 1 -type f -iname d3dx9_30.dll | head -1)" ]; 
     cp -f "$D3DX" gamedata/d3dx9_30.dll
   else
     echo "d3dx9_30.dll not found: copy it from a Windows PC (C:\\Windows\\SysWOW64\\d3dx9_30.dll) into $GAMEDIR/gamedata/"
-    [ -n "$CUR_TTY" ] && printf "\033c\nFlatOut 2: d3dx9_30.dll is missing.\nCopy it from a Windows PC\n(C:\\\\Windows\\\\SysWOW64\\\\d3dx9_30.dll)\ninto %s/gamedata/\n" "$GAMEDIR" > "$CUR_TTY"
+    fo2_say "FlatOut 2: d3dx9_30.dll is missing. Copy it from a Windows PC (C:\\Windows\\SysWOW64\\d3dx9_30.dll) into $GAMEDIR/gamedata/, then start the port again."
     sleep 8
     exit 1
   fi
@@ -327,6 +333,6 @@ fi
 ./fo2.aarch64 --cap="${FO2_CAP:-$DEFAULT_CAP}"
 echo "exit code $?"
 if grep -q "unsupported FlatOut2.exe" "$GAMEDIR/log.txt" 2>/dev/null; then
-  [ -n "$CUR_TTY" ] && printf "\033c\nFlatOut 2: this FlatOut2.exe is another build\nthan the one the port was made from.\nPlease open an issue on GitHub with\nports/flatout2/log.txt:\ngithub.com/badcats72/flatout2-portmaster\n" > "$CUR_TTY"
+  fo2_say "FlatOut 2: this FlatOut2.exe is another build than the one the port was made from. Please open an issue on GitHub with ports/flatout2/log.txt: github.com/badcats72/flatout2-portmaster"
   sleep 10
 fi
