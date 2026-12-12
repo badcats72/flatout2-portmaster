@@ -437,6 +437,15 @@ int main(int argc, char** argv) {
         else if (arg == "--auto-advance") config.autoAdvance = true;
         else if (arg.rfind("--lang=", 0) == 0) config.language = arg.substr(7);
     }
+    // The frame rate limit chosen in the game's options (frame_cap.txt, written by guest_runtime.cpp) wins over --cap.
+    if (FILE* f = std::fopen("frame_cap.txt", "r")) {
+        unsigned fps = 0;
+        if (std::fscanf(f, "%u", &fps) == 1 && (fps == 30 || fps == 60 || fps == 90 || fps == 120)) {
+            std::printf("[NFSU2] Frame rate limit %u FPS from the options menu (frame_cap.txt)\n", fps);
+            config.frameLimit = fps;
+        }
+        std::fclose(f);
+    }
 
     std::signal(SIGTERM, signalHandler);
     std::signal(SIGINT, signalHandler);
