@@ -786,6 +786,10 @@ int main(int argc, char** argv) {
 
                 case SDL_CONTROLLERDEVICEADDED:
                     if (!controller) controller = openPad(event.cdevice.which);
+                    // FO2_PAD_ALL=1 (tests): every pad's buttons count, not only the first one's (a virtual pad that
+                    // presses buttons for a test script, beside the console's own)
+                    else if (static const bool all = [] { const char* e = std::getenv("FO2_PAD_ALL"); return e && e[0] == '1'; }(); all)
+                        openPad(event.cdevice.which);
                     break;
 
                 case SDL_CONTROLLERDEVICEREMOVED:
@@ -804,6 +808,9 @@ int main(int argc, char** argv) {
                     break;
 
                 case SDL_CONTROLLERAXISMOTION:
+                    if (static const bool trace = std::getenv("FO2_PAD_TRACE") != nullptr; trace &&
+                        (event.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT || event.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT))
+                        std::printf("[NFSU2 PAD] trigger %d = %d\n", event.caxis.axis, event.caxis.value);
                     if (vkbdHandleAxis(event.caxis.axis, normalizeAxis(event.caxis.value))) break;
                     g_gamepad.axis(event.caxis.axis, event.caxis.value, fo2InRace(), padSetKey);
                     publishGamepad();
