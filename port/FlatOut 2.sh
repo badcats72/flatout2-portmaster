@@ -152,6 +152,7 @@ wsys() { echo "$2" | $ESUDO tee "$1" > /dev/null 2>&1; }
 echo "Video driver: ${SDL_VIDEODRIVER:-SDL default}"
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/var/run}"   # PipeWire's socket on Knulli
 [ -n "$sdl_controllerconfig" ] && export SDL_GAMECONTROLLERCONFIG="$sdl_controllerconfig"
+[ "${ANALOG_STICKS:-}" = "0" ] && export FO2_NO_STICKS="${FO2_NO_STICKS:-1}"   # a console without sticks: only its d-pad steers
 export NFSU2_SHOW_FPS="${FO2_SHOW_FPS:-0}"              # FPS counter, hidden at launch (L2 + R2 or Select + R3 toggles it)
 export FO2_RENDER="${FO2_RENDER:-$DEFAULT_RENDER}"     # RG34XX-SP: 3:2 at 90%, scaled to the full screen; 720x480 is native but costs more
                                                 # (576x384 gains about 5% in the heaviest scenes)
