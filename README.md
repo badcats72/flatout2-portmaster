@@ -111,6 +111,8 @@ The console is seen by the game as an Xbox gamepad: **steering is analog** on th
 
 The game's own Options > Controls menu can remap the controls and set the steering's dead zone, saturation and sensitivity. Your changes are kept.
 
+- **Options > Game options > Frame rate limit:** 30, 60 (default), 90 or 120 FPS. It applies at once and is kept (`frame_cap.txt`, which wins over the launcher's limit). The screen's refresh rate still limits what you see.
+
 | Combination | Action |
 |---|---|
 | **Select + L1** | Swaps A/B and X/Y, remembered. Use it once if your buttons are the wrong way round |
