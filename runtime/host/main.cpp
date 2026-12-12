@@ -403,6 +403,19 @@ static void chooseResolution(R36SHostConfig& config) {
     // scaled. FO2_RENDER=WxH changes it (e.g. 640x480 for a 4:3 picture with bars).
     uint32_t rw = 720, rh = 480;
     parseSize(std::getenv("FO2_RENDER"), rw, rh);
+    // FlatOut 2 lays out its 3D and its 2D (HUD, menus) for 4:3 and stretches them to the render size. The widescreen
+    // correction (FO2_WIDESCREEN, d3d9_gles.cpp wideScale and guest_runtime.cpp fo2WidenFrustum) keeps every shape
+    // right. With it off (FO2_WIDESCREEN=0) the render size is kept 4:3 instead (from its height; from the width if
+    // that is the smaller side) and shown with black bars; FO2_STRETCH=1 then keeps another shape, stretched.
+    const char* ws = std::getenv("FO2_WIDESCREEN");
+    const bool wideOff = ws && ws[0] == '0';
+    if (const char* st = std::getenv("FO2_STRETCH"); wideOff && !(st && st[0] == '1') && rw * 3 != rh * 4) {
+        uint32_t w = (rh * 4 / 3 + 1) & ~1u, h = rh;
+        if (w > rw && rw >= 320) { h = (rw * 3 / 4) & ~1u; w = (h * 4 / 3 + 1) & ~1u; }
+        if (w < 320 || h < 240) { w = 320; h = 240; }
+        std::printf("[NFSU2] Render size %ux%u is not 4:3: %ux%u, with black bars (FO2_STRETCH=1 keeps it stretched)\n", rw, rh, w, h);
+        rw = w; rh = h;
+    }
     config.targetWidth = rw; config.targetHeight = rh;
     config.widescreen = false;   // NFSU2's widescreen fix does not apply to this game
 }
