@@ -111,12 +111,12 @@ has_wayland() {
 case "$MODEL" in
   *R36S*|*r36s*)   # RK3326, 640x480. Community fix by Coreilabs (github.com/coreilabs/flatout2-fix-r36s-darkosEN, MIT),
            # tested on an R36S with dArkOSen, where the game otherwise stayed on a black screen.
-           DEFAULT_DRIVER=KMSDRM; DEFAULT_RENDER=640x480; DEFAULT_CAP=60; KMS_VT=1
+           DEFAULT_DRIVER=KMSDRM; DEFAULT_CAP=60; KMS_VT=1
            export SDL_AUDIODRIVER="${SDL_AUDIODRIVER:-alsa}" ALSOFT_DRIVERS="${ALSOFT_DRIVERS:-alsa}"
            export SDL_VIDEO_GL_DRIVER="${SDL_VIDEO_GL_DRIVER:-libGLESv2.so}" SDL_VIDEO_EGL_DRIVER="${SDL_VIDEO_EGL_DRIVER:-libEGL.so}"
            export FO2_CPU_BOOST="${FO2_CPU_BOOST:-0}"                       # as tested: the system's CPU maximum
            export FO2_VIDEO_THREADS="${FO2_VIDEO_THREADS:-3}" FO2_VIDEO_FAST="${FO2_VIDEO_FAST:-1}" ;;
-  *Pixel2*) DEFAULT_RENDER=640x480; DEFAULT_CAP=60   # GKD Pixel II (Cortex-A35, Mali-G31)
+  *Pixel2*) DEFAULT_CAP=60   # GKD Pixel II (Cortex-A35, Mali-G31)
            # ROCKNIX runs Sway (Wayland); other systems (ZyperOS...) have no compositor: KMSDRM there.
            if has_wayland; then
              DEFAULT_DRIVER=wayland
@@ -125,19 +125,15 @@ case "$MODEL" in
              DEFAULT_DRIVER=KMSDRM                                           # ZyperOS: its mapping is already the right way round
            fi
            export FO2_VIDEO_THREADS="${FO2_VIDEO_THREADS:-3}" FO2_VIDEO_FAST="${FO2_VIDEO_FAST:-1}" ;;
-  *RG351*) DEFAULT_DRIVER=KMSDRM; DEFAULT_RENDER=480x320; DEFAULT_CAP=60   # dArkOS, RK3326, 480x320 panel mounted rotated
-           case "$MODEL" in *RG351MP*|*RG351V*) DEFAULT_RENDER=640x480 ;; esac   # their panel is 640x480
+  *RG351*) DEFAULT_DRIVER=KMSDRM; DEFAULT_CAP=60   # dArkOS, RK3326, 480x320 panel mounted rotated
            export FO2_SWAP_ABXY="${FO2_SWAP_ABXY:-1}"                       # its mapping has A/B and X/Y the other way round
            export FO2_VIDEO_THREADS="${FO2_VIDEO_THREADS:-3}" FO2_VIDEO_FAST="${FO2_VIDEO_FAST:-1}" ;;   # lighter video decoding
-  *RG34XX*) DEFAULT_RENDER=648x432; DEFAULT_CAP=60   # RG34XX-SP: Knulli and muOS (Mali's own driver), ROCKNIX (Wayland)
+  *RG34XX*) DEFAULT_CAP=60   # RG34XX-SP: Knulli and muOS (Mali's own driver), ROCKNIX (Wayland)
            if has_wayland; then DEFAULT_DRIVER=wayland; else DEFAULT_DRIVER=mali; fi ;;
-  *)  # A console nobody has tested: SDL picks the video driver (mali when there is no DRM device), the render size
-      # follows the screen with at most 480 lines, the frame rate limit is the prudent one.
+  *)  # A console nobody has tested: SDL picks the video driver (mali when there is no DRM device), the frame rate
+      # limit is the prudent one.
       DEFAULT_DRIVER=""; [ -e /dev/dri/card0 ] || DEFAULT_DRIVER=mali
-      SW=${DISPLAY_WIDTH:-640}; SH=${DISPLAY_HEIGHT:-480}
-      [ "$SW" -lt "$SH" ] && { T=$SW; SW=$SH; SH=$T; }
-      if [ "$SH" -gt 480 ]; then SW=$(( SW * 480 / SH )); SH=480; fi
-      DEFAULT_RENDER="$(( SW / 2 * 2 ))x$(( SH / 2 * 2 ))"; DEFAULT_CAP=60
+      DEFAULT_CAP=60
       export FO2_VIDEO_THREADS="${FO2_VIDEO_THREADS:-3}" FO2_VIDEO_FAST="${FO2_VIDEO_FAST:-1}" ;;
 esac
 # One launcher since v1.1.0, up to 60 FPS everywhere (FO2_CAP=30 in fo2.env for a steady 30). A copy named "... 30 FPS" still caps at 30.
@@ -153,8 +149,8 @@ echo "Video driver: ${SDL_VIDEODRIVER:-SDL default}"
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/var/run}"   # PipeWire's socket on Knulli
 [ -n "$sdl_controllerconfig" ] && export SDL_GAMECONTROLLERCONFIG="$sdl_controllerconfig"
 export NFSU2_SHOW_FPS="${FO2_SHOW_FPS:-0}"              # FPS counter, hidden at launch (L2 + R2 or Select + R3 toggles it)
-export FO2_RENDER="${FO2_RENDER:-$DEFAULT_RENDER}"     # RG34XX-SP: 3:2 at 90%, scaled to the full screen; 720x480 is native but costs more
-                                                # (576x384 gains about 5% in the heaviest scenes)
+# Render size: the screen's own, times the render scale chosen in Options > Game options (the runtime picks it and
+# sets Savegame/device.cfg to it). FO2_RENDER=WxH in fo2.env sets it directly.
 # fo2.env next to the binary: optional VAR=value lines (# comments), exported before the launch, to try the
 # runtime's switches without editing this script (e.g. FO2_GPU_STRETCH=0, FO2_CPUID_EDX_OFF=800000).
 if [ -f fo2.env ]; then
@@ -180,20 +176,6 @@ newer() {  # 0 when the dotted version $1 is newer than $2
   awk -v a="$1" -v b="$2" 'BEGIN { n = split(a, x, "."); m = split(b, y, "."); if (m > n) n = m
     for (i = 1; i <= n; i++) { if (x[i] + 0 > y[i] + 0) exit 0; if (x[i] + 0 < y[i] + 0) exit 1 } exit 1 }'
 }
-
-# Savegame/device.cfg keeps the display mode (width, height, bits at bytes 120/124/128). At boot the game
-# looks for it among the adapter's modes; the runtime offers only FO2_RENDER, so the 1280x1024x32 its
-# auto-configuration stores never matched, and the auto-configuration (highest details, 0x450AA0) ran again
-# at every launch. The mode is set to the render size before each launch.
-DEVICE="$GAMEDIR/gamedata/Savegame/device.cfg"
-putdw() {  # little-endian dword $2 at byte $1 of device.cfg
-  printf "$(printf '\\x%02x\\x%02x\\x%02x\\x%02x' $(($2 & 255)) $((($2 >> 8) & 255)) $((($2 >> 16) & 255)) $((($2 >> 24) & 255)))" \
-    | dd of="$DEVICE" bs=1 seek="$1" conv=notrunc status=none
-}
-RW=${FO2_RENDER%x*}; RH=${FO2_RENDER#*x}
-if [ -f "$DEVICE" ] && [ "$(wc -c < "$DEVICE" | tr -d " ")" -ge 132 ] && [ "$RW" -gt 0 ] 2>/dev/null && [ "$RH" -gt 0 ] 2>/dev/null; then
-  putdw 120 "$RW" && putdw 124 "$RH" && putdw 128 32 && echo "device.cfg: display mode set to ${RW}x${RH}" || echo "device.cfg: could not set the display mode (the game will reset its settings to the highest)"
-fi
 
 # Lowest visual settings at every launch (the handheld needs them all): textures, track detail and
 # view distance at their minimum, no sun flare, no motion blur. Alpha blending stays (foliage, glass).

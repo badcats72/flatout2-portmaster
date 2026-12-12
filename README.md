@@ -118,6 +118,7 @@ The new bindings are installed once over the earlier ones (kept as `Savegame/am<
 The game's own Options > Controls menu can remap the controls and set the steering's dead zone, saturation and sensitivity. Your changes are kept.
 
 - **Options > Controller options > Face buttons:** *Swapped* exchanges A/B and X/Y, for systems that report them the other way round (the same as Select + L1).
+- **Options > Game options > Render scale:** 100% (the screen's own resolution, the default on every console), 90, 75 or 50%, each shown with the size it gives. It applies at the next start (`render_scale.txt`). A lower scale is faster and softer.
 - **Options > Game options > Frame rate limit:** 30, 60 (default), 90 or 120 FPS. It applies at once and is kept (`frame_cap.txt`, which wins over the launcher's limit). The screen's refresh rate still limits what you see.
 
 | Combination | Action |
@@ -179,7 +180,8 @@ Optional file `ports/flatout2/fo2.env`, one `VARIABLE=value` per line:
 | Variable | Effect |
 |---|---|
 | `FO2_CAP=30` | Frame rate limit (60 by default). 30 gives a steadier picture on small chips |
-| `FO2_RENDER=640x480` | Render size |
+| `FO2_RENDER=640x480` | Render size, any shape (by default the screen's own, times the render scale) |
+| `FO2_RENDER_SCALE=75` | Render scale in percent until one is chosen in the options |
 | `FO2_WIDESCREEN=0` | No shape correction: the picture is 4:3 with black bars on screens of another shape (`FO2_STRETCH=1`: stretched, as before) |
 | `FO2_HUD_EDGES=0` | Race HUD in the 4:3 middle of a wide or square screen instead of at its edges |
 | `FO2_SWAP_ABXY=1` | Start with A/B and X/Y swapped |

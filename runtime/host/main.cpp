@@ -395,6 +395,7 @@ static bool parseSize(const char* text, uint32_t& w, uint32_t& h) {
 //   4:3 or wider (widescreen FOV and HUD), 4:3 with bars on narrower screens (e.g. 1:1). NFSU2_ASPECT=4:3:
 //   always 4:3 (pillarbox on wide screens). NFSU2_RENDER_SCALE=0.5..1 renders below the panel resolution
 //   (scaled up; saves GPU time on big panels). NFSU2_RENDER=WxH sets the render size directly.
+extern "C" void fo2SetNativeSize(uint32_t width, uint32_t height, unsigned percent);   // guest_runtime.cpp (options menu)
 static void chooseResolution(R36SHostConfig& config) {
     uint32_t sw = R36S_SCREEN_WIDTH, sh = R36S_SCREEN_HEIGHT;
     SDL_DisplayMode mode{};
@@ -408,11 +409,19 @@ static void chooseResolution(R36SHostConfig& config) {
     const char* rotEnv = std::getenv("NFSU2_ROTATE");
     config.rotation = rotEnv ? static_cast<uint32_t>(std::atoi(rotEnv)) : (sh > sw ? 90u : 0u);
     if (config.rotation != 90 && config.rotation != 270) config.rotation = 0;
-    // The screen as the player holds it.
-    // FlatOut 2 renders at any mode the adapter lists: the panel's own 720x480 by default, so nothing is
-    // scaled. FO2_RENDER=WxH changes it (e.g. 640x480 for a 4:3 picture with bars).
-    uint32_t rw = 720, rh = 480;
-    parseSize(std::getenv("FO2_RENDER"), rw, rh);
+    // The render size: the screen's own (as the player holds it), times the render scale chosen in the game's options
+    // (render_scale.txt, written by guest_runtime.cpp: 100, 90, 75 or 50 percent; FO2_RENDER_SCALE before a choice
+    // is made). FO2_RENDER=WxH sets it directly.
+    const bool turned = config.rotation == 90 || config.rotation == 270;
+    const uint32_t lw = turned ? sh : sw, lh = turned ? sw : sh;
+    unsigned pct = 100;
+    if (const char* e = std::getenv("FO2_RENDER_SCALE")) pct = static_cast<unsigned>(std::atoi(e));
+    if (FILE* f = std::fopen("render_scale.txt", "r")) { unsigned v = 0; if (std::fscanf(f, "%u", &v) == 1) pct = v; std::fclose(f); }
+    if (pct < 25 || pct > 100) pct = 100;
+    uint32_t rw = std::max(320u, (lw * pct / 100) & ~1u), rh = std::max(240u, (lh * pct / 100) & ~1u);
+    const bool given = parseSize(std::getenv("FO2_RENDER"), rw, rh);
+    std::printf("[NFSU2] Screen %ux%u, render %ux%u (%s)\n", lw, lh, rw, rh, given ? "FO2_RENDER" : (std::to_string(pct) + "%").c_str());
+    fo2SetNativeSize(lw, lh, given ? 0 : pct);
     // FlatOut 2 lays out its 3D and its 2D (HUD, menus) for 4:3 and stretches them to the render size. The widescreen
     // correction (FO2_WIDESCREEN, d3d9_gles.cpp wideScale and guest_runtime.cpp fo2WidenFrustum) keeps every shape
     // right. With it off (FO2_WIDESCREEN=0) the render size is kept 4:3 instead (from its height; from the width if
@@ -428,6 +437,19 @@ static void chooseResolution(R36SHostConfig& config) {
     }
     config.targetWidth = rw; config.targetHeight = rh;
     config.widescreen = false;   // NFSU2's widescreen fix does not apply to this game
+    // Savegame/device.cfg keeps the display mode (width, height, bits at bytes 120 / 124 / 128). At boot the game looks
+    // for it among the adapter's modes, which offer only the render size: any other size ran the game's
+    // auto-configuration again (highest details, 0x450AA0). It is set to the render size before the game starts.
+    const std::string cfg = config.gameDir + "/Savegame/device.cfg";
+    if (FILE* f = std::fopen(cfg.c_str(), "r+b")) {
+        std::fseek(f, 0, SEEK_END);
+        if (std::ftell(f) >= 132) {
+            const uint32_t mode[3] = {rw, rh, 32};
+            std::fseek(f, 120, SEEK_SET);
+            std::fwrite(mode, 4, 3, f);
+        }
+        std::fclose(f);
+    }
 }
 
 extern "C" void nfsInstallCrashHandler();   // guest_runtime.cpp

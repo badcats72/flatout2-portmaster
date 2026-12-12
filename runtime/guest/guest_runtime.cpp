@@ -1543,9 +1543,10 @@ static void* fo2OpenSpyGameId() {
 }
 
 // The port's own options, in the game's menus (FO2_PORT_OPTIONS=0 leaves them as they are): "Frame rate limit"
-// (30 / 60 / 90 / 120) at the end of Game options and "Face buttons" (standard / swapped) in Controller options. The
+// (30 / 60 / 90 / 120) and "Render scale" (100 / 90 / 75 / 50 %) at the end of Game options and "Face buttons" (standard / swapped) in Controller options. The
 // Lua added to OptionsMenu.bed (fo2OptionsMenuScript) reports a choice through GetPaletteColor (hook 0x4622DA) with
-// a number no palette index reaches: 4607890 + 0/1 for the buttons, 4607900 + the limit for the frame rate.
+// a number no palette index reaches: 4607890 + 0/1 for the buttons, 4607900 + the limit for the frame rate,
+// 4608000 + the percent for the render scale.
 // The limit applies at once and is kept in frame_cap.txt next to the game (it then wins over the launcher's --cap);
 // the buttons are swapped by the host (main.cpp, swap_buttons.txt, the same switch as Select + L1).
 static bool fo2PortOptionsEnabled() {
@@ -1554,6 +1555,13 @@ static bool fo2PortOptionsEnabled() {
 }
 constexpr uint32_t portSwapCode = 4607890u, portCapCode = 4607900u;
 static constexpr unsigned kPortCaps[4] = {30, 60, 90, 120};
+// Render scale (options menu): the screen's size and the scale this launch renders at (0: FO2_RENDER set, no entry).
+// A choice is kept in render_scale.txt and applies at the next launch (host/main.cpp chooseResolution).
+static uint32_t fo2NativeW = 0, fo2NativeH = 0;
+static unsigned fo2ScalePct = 0;
+static constexpr unsigned kPortScales[4] = {100, 90, 75, 50};
+constexpr uint32_t portScaleCode = 4608000u;   // + percent
+extern "C" void fo2SetNativeSize(uint32_t width, uint32_t height, unsigned percent) { fo2NativeW = width; fo2NativeH = height; fo2ScalePct = percent; }
 static void (*fo2FaceSwapSet)(int) = nullptr;
 static int (*fo2FaceSwapGet)() = nullptr;
 extern "C" void fo2SetFaceSwapHandlers(void (*set)(int), int (*get)()) { fo2FaceSwapSet = set; fo2FaceSwapGet = get; }
@@ -1563,6 +1571,13 @@ static bool fo2PortSetting() {
     if (code == portSwapCode || code == portSwapCode + 1) {
         if (fo2FaceSwapSet) fo2FaceSwapSet(int(code - portSwapCode));
         g_eax = 34;   // a valid palette index for the unused return value
+        return true;
+    }
+    for (unsigned pct : kPortScales) {
+        if (code != portScaleCode + pct) continue;
+        if (FILE* f = std::fopen("render_scale.txt", "w")) { std::fprintf(f, "%u\n", pct); std::fclose(f); }
+        NFS_RUNTIME_LOG(ANDROID_LOG_INFO, "NFSU2", "[FO2] render scale %u%% from the next launch (options menu)", pct);
+        g_eax = 34;
         return true;
     }
     for (unsigned fps : kPortCaps) {
@@ -1583,8 +1598,20 @@ static std::string fo2OptionsMenuScript() {
     unsigned capIndex = 1;   // 60, also for "uncapped" and other values until the player picks one
     for (unsigned i = 0; i < 4; ++i) if (kPortCaps[i] == cap) capIndex = i;
     const int swap = fo2FaceSwapGet ? fo2FaceSwapGet() : 0;
-    char head[128];
-    std::snprintf(head, sizeof head, "\nlocal portCap, portSwap = %u, %d\n", capIndex, swap ? 1 : 0);
+    char head[512];
+    int n = std::snprintf(head, sizeof head, "\nlocal portCap, portSwap = %u, %d\n", capIndex, swap ? 1 : 0);
+    // render scale: the entry's values name the size each gives (nil: no entry, the size was set with FO2_RENDER)
+    if (fo2ScalePct && fo2NativeW && fo2NativeH) {
+        unsigned scaleIndex = 0;
+        for (unsigned i = 0; i < 4; ++i) if (kPortScales[i] == fo2ScalePct) scaleIndex = i;
+        n += std::snprintf(head + n, sizeof head - n, "local portScale, portScales = %u, {", scaleIndex);
+        for (unsigned pct : kPortScales)
+            n += std::snprintf(head + n, sizeof head - n, " { %u, \"%u%%  %ux%u\" },", pct, pct,
+                               std::max(320u, (fo2NativeW * pct / 100) & ~1u), std::max(240u, (fo2NativeH * pct / 100) & ~1u));
+        n += std::snprintf(head + n, sizeof head - n, " }\n");
+    } else {
+        n += std::snprintf(head + n, sizeof head - n, "local portScale, portScales = 0, nil\n");
+    }
     return head + std::string(R"lua(if PC and menu_options and options_game_pc and options_controller then
   local W = ConvertToWString
   local caps = { 30, 60, 90, 120 }
@@ -1593,6 +1620,13 @@ static std::string fo2OptionsMenuScript() {
   local swapItem = { title=W("FACE BUTTONS"), type=TYPE_VALUE, category="", setting="",
     data = { W("Standard"), W("Swapped (A/B, X/Y)") } }
   table.insert(options_game_pc, 7, capItem)
+  local scaleItem
+  if portScales then
+    local names = {}
+    for i, s in ipairs(portScales) do names[i] = W(s[2]) end
+    scaleItem = { title=W("RENDER SCALE (RESTART)"), type=TYPE_VALUE, category="", setting="", data = names }
+    table.insert(options_game_pc, 7, scaleItem)
+  end
   table.insert(options_controller, swapItem)
   local function bind(item, get, set)
     local o = item.frame and item.frame.value
@@ -1605,6 +1639,9 @@ static std::string fo2OptionsMenuScript() {
   function menu_options.init(self)
     init(self)
     bind(capItem, function() return portCap end, function(v) portCap = v; GetPaletteColor(4607900 + caps[v + 1]) end)
+    if scaleItem then
+      bind(scaleItem, function() return portScale end, function(v) portScale = v; GetPaletteColor(4608000 + portScales[v + 1][1]) end)
+    end
     bind(swapItem, function() return portSwap end, function(v) portSwap = v; GetPaletteColor(4607890 + v) end)
   end
 end
