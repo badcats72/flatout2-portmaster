@@ -97,19 +97,29 @@ Do the same, then delete the two old launchers (`FlatOut 2 [RK3326 - 30 FPS].sh`
 
 The console is seen by the game as an Xbox gamepad: **steering is analog** on the left stick. On consoles without a stick, the d-pad steers progressively, like a stick pushed by the thumb. A small dead zone ignores a stick that drifts at rest.
 
-| Button | In a race |
-|---|---|
-| Left stick / d-pad | Steer |
-| South button | Accelerate, confirm |
-| West button | Brake, reverse |
-| East button | Handbrake, back |
-| North button | Reset the car |
-| R1 | Nitro |
-| R2 / L2 | Shift up / down |
-| Select | Change camera |
-| Start | Pause |
+The buttons follow the PlayStation 2 release of the game, by position: the bottom button accelerates as the PS2's cross did, the left one brakes as its square did, and so on. The menus show the letters printed on the console (Nintendo layout, as on most PortMaster handhelds: B at the bottom, A on the right, Y on the left, X at the top; `FO2_BUTTON_LABELS=xbox`, `playstation` or `keys` changes them).
+
+| Button | In a race | In the menus |
+|---|---|---|
+| Left stick / d-pad | Steer | Move |
+| Bottom (B) | Accelerate | Confirm |
+| Left (Y) | Brake, reverse | Extra action (test car, track info) |
+| Right (A) | Handbrake | Back |
+| Top (X) | Reset the car | |
+| R1 | Nitro | |
+| L1 | Look back | |
+| L2 | Player list | |
+| R2 / L3 | Shift up / down (manual gearbox) | |
+| Select | Change camera | |
+| Start | Pause | Back |
+
+The new bindings are installed once over the earlier ones (kept as `Savegame/am<guid>.dat.before-ps2`). `FO2_PAD_LAYOUT=pc` keeps the earlier layout (L2 shifts down).
 
 The game's own Options > Controls menu can remap the controls and set the steering's dead zone, saturation and sensitivity. Your changes are kept.
+
+- **Options > Controller options > Face buttons:** *Swapped* exchanges A/B and X/Y, for systems that report them the other way round (the same as Select + L1).
+- **Options > Game options > Render scale:** 100% (the screen's own resolution, the default on every console), 90, 75 or 50%, each shown with the size it gives. It applies at the next start (`render_scale.txt`). A lower scale is faster and softer.
+- **Options > Game options > Frame rate limit:** 30, 60 (default), 90 or 120 FPS. It applies at once and is kept (`frame_cap.txt`, which wins over the launcher's limit). The screen's refresh rate still limits what you see.
 
 | Combination | Action |
 |---|---|
@@ -170,7 +180,10 @@ Optional file `ports/flatout2/fo2.env`, one `VARIABLE=value` per line:
 | Variable | Effect |
 |---|---|
 | `FO2_CAP=30` | Frame rate limit (60 by default). 30 gives a steadier picture on small chips |
-| `FO2_RENDER=640x480` | Render size |
+| `FO2_RENDER=640x480` | Render size, any shape (by default the screen's own, times the render scale) |
+| `FO2_RENDER_SCALE=75` | Render scale in percent until one is chosen in the options |
+| `FO2_WIDESCREEN=0` | No shape correction: the picture is 4:3 with black bars on screens of another shape (`FO2_STRETCH=1`: stretched, as before) |
+| `FO2_HUD_EDGES=0` | Race HUD in the 4:3 middle of a wide or square screen instead of at its edges |
 | `FO2_SWAP_ABXY=1` | Start with A/B and X/Y swapped |
 | `FO2_KEEP_SETTINGS=1` | Keep the game's own graphics settings (the launcher otherwise forces the lowest) |
 | `NFSU2_SHOW_FPS=1` | FPS counter on at launch |
