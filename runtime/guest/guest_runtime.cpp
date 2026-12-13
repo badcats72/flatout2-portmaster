@@ -536,9 +536,10 @@ void serviceGuestSound();
 // D3D9 methods read at most args[0..9]: copy 12.
 extern "C" int nfs_fx_cap_depth;
 extern "C" void nfs_fx_capture(uint32_t token,const uint32_t* args,uint32_t count,int deferred);
-void guestFrameLog();
+void guestFrameLog();void guestFramePresented();   // guest_kernel.inc
 void d3dDispatch(){uint32_t args[32];std::memcpy(args,ptr(g_esp+4,48),48);uint32_t count=0;uint32_t token=d3dToken;
-    if(token==0x7e002110u)guestFrameLog();
+    // Every Present lands here (d3dDispatchFromCallVa too): the game clock's frame boundary (guest_kernel.inc).
+    if(token==0x7e002110u){guestFrameLog();guestFramePresented();}
     if(__builtin_expect(nfs_fx_cap_depth!=0,0))nfs_fx_capture(token,nullptr,0,0);  // effect state memo: not replayable
     // Fast path: a queued (or filtered) call other than Present returns straight away.
     if(parallelGuest&&token!=0x7e002110u){uint32_t result;
@@ -1462,7 +1463,6 @@ void quiesceGuestFilesForExit(int timeoutMs){
 void setGuestPaused(bool paused) {guestPaused=paused;}
 bool guestDrivingControls() {return inputDrivingMode.load();}
 extern "C" int nfsGuestDriving(){return inputDrivingMode.load()?1:0;}
-extern "C" void nfsGuestFramePresented(){guestFramePresented();}
 // FO2_CPUID_EDX_OFF=<hex>: CPUID leaf 1 EDX bits the guest does not see (26 = SSE2: its video decoder then
 // takes another IDCT path). g_cpuid_edx1 is the lifted code's mask (recomp_types.h, constant-initialized).
 extern "C" uint32_t g_cpuid_edx1;
