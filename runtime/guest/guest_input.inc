@@ -103,7 +103,19 @@ void inputDeviceInstance(uint32_t address,uint32_t kind,uint32_t bytes){
     std::memcpy(ptr(address+40,std::strlen(name)+1),name,std::strlen(name)+1);
     std::memcpy(ptr(address+300,std::strlen(name)+1),name,std::strlen(name)+1);
 }
+// The game's controller choice (Settings.Control.Controller at 0x8D7BE4, 1 = gamepad; ControllerGuid parsed into the
+// 16 bytes [0x69C2D0] points to) comes from Savegame/options.cfg, where the launcher sets it. On a fresh install that
+// file does not exist yet: the first session ran on the keyboard and the d-pad, which drives the stick axis in a race,
+// did not steer. Set here before the game opens its devices; FO2_DIRECTINPUT_PAD=0 keeps the keyboard.
+void fo2SelectGamepad(){
+    static const bool off=[]{const char* e=std::getenv("FO2_DIRECTINPUT_PAD");return e&&e[0]=='0';}();
+    if(off||!memory->writable(0x8D7BE4,4))return;
+    const uint32_t was=read32(0x8D7BE4);write32(0x8D7BE4,1);
+    const uint32_t guid=read32(0x69C2D0);if(was!=1&&guid&&memory->writable(guid,16))std::memcpy(ptr(guid,16),padProductGuid.data(),16);
+    if(was!=1)NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Controller setting was %u: gamepad selected (no options.cfg yet?)",was);
+}
 void directInputCreate(){
+    fo2SelectGamepad();
     uint32_t output=arg(3);if(!output){ret(0x80004003,5);return;}write32(output,0);
     if(arg(4)){ret(0x80040110,5);return;}
     if(arg(1)!=0x800){ret(diInvalid,5);return;}
