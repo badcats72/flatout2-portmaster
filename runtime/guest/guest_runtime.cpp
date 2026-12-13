@@ -1542,7 +1542,62 @@ static void* fo2OpenSpyGameId() {
     return nullptr;
 }
 
+// The port's own options, in the game's menus (FO2_PORT_OPTIONS=0 leaves them as they are): "Frame rate limit"
+// (30 / 60 / 90 / 120) at the end of Game options. The Lua added to OptionsMenu.bed (fo2OptionsMenuScript) reports a
+// choice through GetPaletteColor (hook 0x4622DA) with a number no palette index reaches: 4607900 + the limit.
+// The limit applies at once and is kept in frame_cap.txt next to the game (it then wins over the launcher's --cap).
+static bool fo2PortOptionsEnabled() {
+    static const bool on = [] { const char* e = std::getenv("FO2_PORT_OPTIONS"); return !e || e[0] != '0'; }();
+    return on;
+}
+constexpr uint32_t portCapCode = 4607900u;
+static constexpr unsigned kPortCaps[4] = {30, 60, 90, 120};
+
+static bool fo2PortSetting() {
+    const uint32_t code = g_eax;
+    for (unsigned fps : kPortCaps) {
+        if (code != portCapCode + fps) continue;
+        setGuestFrameLimit(fps);
+        if (FILE* f = std::fopen("frame_cap.txt", "w")) { std::fprintf(f, "%u\n", fps); std::fclose(f); }
+        NFS_RUNTIME_LOG(ANDROID_LOG_INFO, "NFSU2", "[FO2] frame rate limit %u FPS (options menu)", fps);
+        g_eax = 34;   // a valid palette index for the unused return value
+        return true;
+    }
+    return false;
+}
+
+// Lua added at the end of OptionsMenu.bed: runs in that chunk, so it sees the file's locals (the option tables,
+// TYPE_VALUE). The item has no Settings entry: its value lives here, set from the runtime's current state.
+static std::string fo2OptionsMenuScript() {
+    const unsigned cap = frameLimit.load(std::memory_order_relaxed);
+    unsigned capIndex = 1;   // 60, also for "uncapped" and other values until the player picks one
+    for (unsigned i = 0; i < 4; ++i) if (kPortCaps[i] == cap) capIndex = i;
+    char head[128];
+    std::snprintf(head, sizeof head, "\nlocal portCap = %u\n", capIndex);
+    return head + std::string(R"lua(if PC and menu_options and options_game_pc then
+  local W = ConvertToWString
+  local caps = { 30, 60, 90, 120 }
+  local capItem = { title=W("FRAME RATE LIMIT"), type=TYPE_VALUE, category="", setting="",
+    data = { W("30 FPS"), W("60 FPS"), W("90 FPS"), W("120 FPS") } }
+  table.insert(options_game_pc, 7, capItem)
+  local function bind(item, get, set)
+    local o = item.frame and item.frame.value
+    if not o then return end
+    o.getValue = function(self) return get() end
+    o.setValue = function(self, value) set(value) end
+    o:setTitle()
+  end
+  local init = menu_options.init
+  function menu_options.init(self)
+    init(self)
+    bind(capItem, function() return portCap end, function(v) portCap = v; GetPaletteColor(4607900 + caps[v + 1]) end)
+  end
+end
+)lua");
+}
+
 static void fo2SelectOpenSpyCatalog() {
+    if (fo2PortSetting()) return;
     if (g_eax != openSpySelectPC && g_eax != openSpySelectZoom) return;
     const char* selected = g_eax == openSpySelectPC ? openSpyPC : openSpyZoom;
     if (void* id = fo2OpenSpyGameId()) {
@@ -1620,11 +1675,27 @@ static void fo2MultiplayerMenuScriptRead() {
         const uint32_t file = read32(buffer - 4);
         if (buffer != scriptBuffer || file != scriptFile) remaining = {};
         const std::string_view chunk(static_cast<const char*>(ptr(buffer, count)), count);
+        // FO2_SCRIPT_TRACE=1: the name in each script's header as it is read
+        static const bool trace = [] { const char* e = std::getenv("FO2_SCRIPT_TRACE"); return e && e[0] == '1'; }();
+        if (trace && buffer != scriptBuffer) {
+            const size_t at = chunk.find("--// ");
+            if (at != std::string_view::npos)
+                NFS_RUNTIME_LOG(ANDROID_LOG_INFO, "NFSU2", "[FO2 SCRIPT] %.*s", int(std::min<size_t>(40, chunk.size() - at)), chunk.data() + at);
+        }
+        // The scripts that get an addition, recognised by the name in their header.
+        const std::string* script = nullptr;
         if (chunk.find("--// MultiplayerMenu.bed") != std::string_view::npos && fo2OpenSpyGameId()) {
-            static const std::string script = fo2MultiplayerMenuScript();
+            static const std::string multiplayer = fo2MultiplayerMenuScript();
+            script = &multiplayer;
+        } else if (chunk.find("--// OptionsMenu.bed\r") != std::string_view::npos && fo2PortOptionsEnabled()) {
+            static const std::string options = fo2OptionsMenuScript();
+            script = &options;
+        }
+        if (script) {
+            NFS_RUNTIME_LOG(ANDROID_LOG_INFO, "NFSU2", "[FO2] %zu bytes of Lua added to a menu script", script->size());
             scriptBuffer = buffer;
             scriptFile = file;
-            remaining = script;
+            remaining = *script;
         }
         return;
     }
