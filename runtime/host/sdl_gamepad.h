@@ -53,6 +53,10 @@ public:
     }
     template<class SetKey> void axis(uint8_t sdlAxis, int16_t raw, bool driving, SetKey&& setKey) {
         const float v = raw < 0 ? raw / 32768.0f : raw / 32767.0f;
+        // FO2_NO_STICKS=1 (the launcher sets it when PortMaster's device info says the console has no analog sticks): their
+        // axes are ignored, so a stick axis a console reports from nothing cannot steer or move the menus.
+        static const bool noSticks = [] { const char* e = std::getenv("FO2_NO_STICKS"); return e && e[0] == '1'; }();
+        if (noSticks && sdlAxis <= SDL_CONTROLLER_AXIS_RIGHTY) return;
         switch (sdlAxis) {
         case SDL_CONTROLLER_AXIS_LEFTX: stickX_ = dead(v); break;
         case SDL_CONTROLLER_AXIS_LEFTY: stickY_ = dead(v); break;
@@ -103,7 +107,10 @@ public:
         // ramps (tickDpad) as a thumb would push a stick, as the game's own keyboard steering did.
         // In races only: in the menus the d-pad already sends arrows.
         const float dpadY = driving_ ? (buttons_[Down] ? 1.0f : 0.0f) - (buttons_[Up] ? 1.0f : 0.0f) : 0.0f;
-        axes[0] = std::fabs(stickX_) > 0.05f ? stickX_ : (driving_ ? dpadX_ : 0.0f);
+        // The d-pad wins while it is held (or still easing back): a console without sticks may report an axis that
+        // rests off-centre, which must not take the steering from its d-pad.
+        const float dpadSteer = driving_ ? dpadX_ : 0.0f;
+        axes[0] = std::fabs(dpadSteer) > 0.0f ? dpadSteer : (std::fabs(stickX_) > 0.05f ? stickX_ : 0.0f);
         axes[1] = std::fabs(stickY_) > 0.05f ? stickY_ : dpadY;
         axes[2] = std::max(leftTrigger_, buttons_[L2] ? 1.0f : 0.0f) - std::max(rightTrigger_, buttons_[R2] ? 1.0f : 0.0f);
         axes[3] = rightX_; axes[4] = rightY_; axes[5] = 0;

@@ -175,6 +175,7 @@ Optional file `ports/flatout2/fo2.env`, one `VARIABLE=value` per line:
 | `FO2_KEEP_SETTINGS=1` | Keep the game's own graphics settings (the launcher otherwise forces the lowest) |
 | `NFSU2_SHOW_FPS=1` | FPS counter on at launch |
 | `FO2_STICK_DEADZONE=15` | Stick dead zone in percent (15 by default). Raise it if your stick drifts |
+| `FO2_NO_STICKS=1` | Ignore the stick axes (set by the launcher when PortMaster says the console has no sticks) |
 | `FO2_DPAD_RAMP_MS=150` | Time for the d-pad to reach full steering, in milliseconds (0: at once) |
 | `FO2_DIRECTINPUT_PAD=0` | Keyboard controls of 1.x (digital steering) instead of the gamepad |
 | `FO2_LAN=0` | LAN off |
