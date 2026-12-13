@@ -2020,7 +2020,10 @@ static void fo2MultiplayerMenuScriptRead() {
             static const std::string multiplayer = fo2MultiplayerMenuScript();
             script = &multiplayer;
         } else if (chunk.find("--// OptionsMenu.bed\r") != std::string_view::npos && fo2PortOptionsEnabled()) {
-            static const std::string options = fo2OptionsMenuScript();
+            // Built again at each read: the game reloads this script after a race, and the entry must show the
+            // limit chosen since (a copy made once kept showing the first value).
+            static std::string options;
+            options = fo2OptionsMenuScript();
             script = &options;
         }
         if (script) {
