@@ -1897,9 +1897,35 @@ extern "C" void fo2SetNativeSize(uint32_t width, uint32_t height, unsigned perce
 static void (*fo2FaceSwapSet)(int) = nullptr;
 static int (*fo2FaceSwapGet)() = nullptr;
 extern "C" void fo2SetFaceSwapHandlers(void (*set)(int), int (*get)()) { fo2FaceSwapSet = set; fo2FaceSwapGet = get; }
+// Menus on a screen that is not 4:3, with the widescreen on (options menu, "Menus"): stretched to the whole screen as
+// before 2.4 (1, the default) or kept 4:3 with black bars (0). Races are not touched: their 3D is widened, their HUD
+// goes to the edges. The 2D draws read it at once (d3d9_gles.cpp, decideWide); kept in menu_stretch.txt, or set with
+// FO2_MENU_STRETCH=0/1 until a choice is made.
+constexpr uint32_t portMenuCode = 4607895u;   // + 0 (4:3) / 1 (stretched)
+static std::atomic<int> fo2MenuStretchState{-1};
+extern "C" int fo2MenuStretch() {
+    int v = fo2MenuStretchState.load(std::memory_order_relaxed);
+    if (v >= 0) return v;
+    v = 1;
+    if (const char* e = std::getenv("FO2_MENU_STRETCH"); e && (e[0] == '0' || e[0] == '1')) v = e[0] - '0';
+    if (FILE* f = std::fopen("menu_stretch.txt", "r")) { const int c = std::fgetc(f); std::fclose(f); if (c == '0' || c == '1') v = c - '0'; }
+    fo2MenuStretchState.store(v, std::memory_order_relaxed);
+    return v;
+}
+static bool fo2MenuEntryShown() {   // only where it changes something: widescreen on, a screen that is not 4:3
+    const char* e = std::getenv("FO2_WIDESCREEN");
+    return !(e && e[0] == '0') && fo2NativeW && fo2NativeH && fo2NativeW * 3 != fo2NativeH * 4;
+}
 
 static bool fo2PortSetting() {
     const uint32_t code = g_eax;
+    if (code == portMenuCode || code == portMenuCode + 1) {
+        fo2MenuStretchState.store(int(code - portMenuCode), std::memory_order_relaxed);
+        if (FILE* f = std::fopen("menu_stretch.txt", "w")) { std::fprintf(f, "%u\n", code - portMenuCode); std::fclose(f); }
+        NFS_RUNTIME_LOG(ANDROID_LOG_INFO, "NFSU2", "[FO2] menus %s (options menu)", code == portMenuCode ? "4:3" : "stretched to the screen");
+        g_eax = 34;
+        return true;
+    }
     if (code == portSwapCode || code == portSwapCode + 1) {
         if (fo2FaceSwapSet) fo2FaceSwapSet(int(code - portSwapCode));
         g_eax = 34;   // a valid palette index for the unused return value
@@ -1931,7 +1957,8 @@ static std::string fo2OptionsMenuScript() {
     for (unsigned i = 0; i < 4; ++i) if (kPortCaps[i] == cap) capIndex = i;
     const int swap = fo2FaceSwapGet ? fo2FaceSwapGet() : 0;
     char head[512];
-    int n = std::snprintf(head, sizeof head, "\nlocal portCap, portSwap = %u, %d\n", capIndex, swap ? 1 : 0);
+    int n = std::snprintf(head, sizeof head, "\nlocal portCap, portSwap, portMenus = %u, %d, %s\n", capIndex, swap ? 1 : 0,
+                          fo2MenuEntryShown() ? (fo2MenuStretch() ? "0" : "1") : "nil");
     // render scale: the entry's values name the size each gives (nil: no entry, the size was set with FO2_RENDER)
     if (fo2ScalePct && fo2NativeW && fo2NativeH) {
         unsigned scaleIndex = 0;
@@ -1959,6 +1986,11 @@ static std::string fo2OptionsMenuScript() {
     scaleItem = { title=W("RENDER SCALE (RESTART)"), type=TYPE_VALUE, category="", setting="", data = names }
     table.insert(options_game_pc, 7, scaleItem)
   end
+  local menusItem
+  if portMenus then
+    menusItem = { title=W("MENUS"), type=TYPE_VALUE, category="", setting="", data = { W("Full screen"), W("4:3") } }
+    table.insert(options_game_pc, 7, menusItem)
+  end
   table.insert(options_controller, swapItem)
   local function bind(item, get, set)
     local o = item.frame and item.frame.value
@@ -1975,6 +2007,9 @@ static std::string fo2OptionsMenuScript() {
       bind(scaleItem, function() return portScale end, function(v) portScale = v; GetPaletteColor(4608000 + portScales[v + 1][1]) end)
     end
     bind(swapItem, function() return portSwap end, function(v) portSwap = v; GetPaletteColor(4607890 + v) end)
+    if menusItem then
+      bind(menusItem, function() return portMenus end, function(v) portMenus = v; GetPaletteColor(4607895 + 1 - v) end)
+    end
   end
 end
 )lua");

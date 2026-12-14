@@ -108,6 +108,9 @@ mkdir -p gamedata/Savegame
 MODEL="$(grep -m1 '^Hardware' /proc/cpuinfo 2>/dev/null; tr '\000' ' ' < /proc/device-tree/model 2>/dev/null; tr '\000' ' ' < /proc/device-tree/compatible 2>/dev/null) ${DEVICE_NAME:-}"
 echo "Console: $MODEL"
 KMS_VT=0
+# RK3326 consoles keep the 2.3 picture: the wider view of a 3:2 screen (FO2_WIDESCREEN) costs them frames they do not
+# have, so the 4:3 picture is stretched to the screen as before. FO2_WIDESCREEN=1 in fo2.env turns the wider view on.
+rk3326_picture() { export FO2_WIDESCREEN="${FO2_WIDESCREEN:-0}" FO2_STRETCH="${FO2_STRETCH:-1}"; }
 # ROCKNIX runs a Wayland compositor (Sway); other systems draw straight to the screen. 0 when its socket is there.
 has_wayland() {
   W_DIR="${XDG_RUNTIME_DIR:-/run/0-runtime-dir}"; W_SOCK="${WAYLAND_DISPLAY:-wayland-1}"
@@ -117,12 +120,12 @@ has_wayland() {
 case "$MODEL" in
   *R36S*|*r36s*)   # RK3326, 640x480. Community fix by Coreilabs (github.com/coreilabs/flatout2-fix-r36s-darkosEN, MIT),
            # tested on an R36S with dArkOSen, where the game otherwise stayed on a black screen.
-           DEFAULT_DRIVER=KMSDRM; DEFAULT_CAP=60; KMS_VT=1
+           DEFAULT_DRIVER=KMSDRM; DEFAULT_CAP=60; KMS_VT=1; rk3326_picture
            export SDL_AUDIODRIVER="${SDL_AUDIODRIVER:-alsa}" ALSOFT_DRIVERS="${ALSOFT_DRIVERS:-alsa}"
            export SDL_VIDEO_GL_DRIVER="${SDL_VIDEO_GL_DRIVER:-libGLESv2.so}" SDL_VIDEO_EGL_DRIVER="${SDL_VIDEO_EGL_DRIVER:-libEGL.so}"
            export FO2_CPU_BOOST="${FO2_CPU_BOOST:-0}"                       # as tested: the system's CPU maximum
            export FO2_VIDEO_THREADS="${FO2_VIDEO_THREADS:-3}" FO2_VIDEO_FAST="${FO2_VIDEO_FAST:-1}" ;;
-  *Pixel2*) DEFAULT_CAP=60   # GKD Pixel II (Cortex-A35, Mali-G31)
+  *Pixel2*) DEFAULT_CAP=60; rk3326_picture   # GKD Pixel II (Cortex-A35, Mali-G31)
            # ROCKNIX runs Sway (Wayland); other systems (ZyperOS...) have no compositor: KMSDRM there.
            if has_wayland; then
              DEFAULT_DRIVER=wayland
@@ -131,10 +134,11 @@ case "$MODEL" in
              DEFAULT_DRIVER=KMSDRM                                           # ZyperOS: its mapping is already the right way round
            fi
            export FO2_VIDEO_THREADS="${FO2_VIDEO_THREADS:-3}" FO2_VIDEO_FAST="${FO2_VIDEO_FAST:-1}" ;;
-  *RG351*) DEFAULT_DRIVER=KMSDRM; DEFAULT_CAP=60   # dArkOS, RK3326, 480x320 panel mounted rotated
+  *RG351*) DEFAULT_DRIVER=KMSDRM; DEFAULT_CAP=60; rk3326_picture   # dArkOS, RK3326, 480x320 panel mounted rotated
            export FO2_SWAP_ABXY="${FO2_SWAP_ABXY:-1}"                       # its mapping has A/B and X/Y the other way round
            export FO2_VIDEO_THREADS="${FO2_VIDEO_THREADS:-3}" FO2_VIDEO_FAST="${FO2_VIDEO_FAST:-1}" ;;   # lighter video decoding
   *RG34XX*) DEFAULT_CAP=60   # RG34XX-SP: Knulli and muOS (Mali's own driver), ROCKNIX (Wayland)
+           export FO2_RENDER_SCALE="${FO2_RENDER_SCALE:-90}"               # 648x432 as before 2.4: 720x480 costs frames
            if has_wayland; then DEFAULT_DRIVER=wayland; else DEFAULT_DRIVER=mali; fi ;;
   *)  # A console nobody has tested: SDL picks the video driver (mali when there is no DRM device), the frame rate
       # limit is the prudent one.

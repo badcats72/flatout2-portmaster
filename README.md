@@ -118,7 +118,8 @@ The new bindings are installed once over the earlier ones (kept as `Savegame/am<
 The game's own Options > Controls menu can remap the controls and set the steering's dead zone, saturation and sensitivity. Your changes are kept.
 
 - **Options > Controller options > Face buttons:** *Swapped* exchanges A/B and X/Y, for systems that report them the other way round (the same as Select + L1).
-- **Options > Game options > Render scale:** 100% (the screen's own resolution, the default on every console), 90, 75 or 50%, each shown with the size it gives. It applies at the next start (`render_scale.txt`). A lower scale is faster and softer.
+- **Options > Game options > Render scale:** 100% (the screen's own resolution), 90, 75 or 50%, each shown with the size it gives. The default is 100%, except 90% on the RG34XX-SP (648x432, as before). It applies at the next start (`render_scale.txt`). A lower scale is faster and softer.
+- **Options > Game options > Menus:** *Full screen* (default) stretches the menus, loading screens and videos to the whole screen, as before 2.4; *4:3* keeps their shape, with black bars. It applies at once (`menu_stretch.txt`) and only shows on a screen that is not 4:3 with the wider view on. Races keep the wider view either way.
 - **Options > Game options > Frame rate limit:** 30, 60 (default), 90 or 120 FPS. It applies at once and is kept (`frame_cap.txt`, which wins over the launcher's limit). The screen's refresh rate still limits what you see.
 
 | Combination | Action |
@@ -183,7 +184,8 @@ Optional file `ports/flatout2/fo2.env`, one `VARIABLE=value` per line:
 | `FO2_MAX_FRAME_MS=40` | In a race, a slow frame brings at most this much game time (brief slow motion instead of extra physics). Off by default: on RK3326 consoles the game would run in slow motion most of the time |
 | `FO2_RENDER=640x480` | Render size, any shape (by default the screen's own, times the render scale) |
 | `FO2_RENDER_SCALE=75` | Render scale in percent until one is chosen in the options |
-| `FO2_WIDESCREEN=0` | No shape correction: the picture is 4:3 with black bars on screens of another shape (`FO2_STRETCH=1`: stretched, as before) |
+| `FO2_WIDESCREEN=0` | No shape correction: the picture is 4:3 with black bars on screens of another shape (`FO2_STRETCH=1`: stretched, as before). This is the default on RK3326 consoles (RG351P, R36S…), where the wider view costs frames; `FO2_WIDESCREEN=1` turns it on there |
+| `FO2_MENU_STRETCH=0` | Menus in 4:3 with black bars until a choice is made in the options (1, the default: stretched) |
 | `FO2_HUD_EDGES=0` | Race HUD in the 4:3 middle of a wide or square screen instead of at its edges |
 | `FO2_SWAP_ABXY=1` | Start with A/B and X/Y swapped |
 | `FO2_KEEP_SETTINGS=1` | Keep the game's own graphics settings (the launcher otherwise forces the lowest) |
