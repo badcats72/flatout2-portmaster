@@ -6,7 +6,7 @@ FlatOut 2 (PC) statically recompiled to native ARM64 Linux, as a PortMaster-styl
 
 **Transparency:** this port was developed entirely with Claude, Anthropic's AI, which wrote the code. My own part was testing it on real consoles, analysing the results and proposing improvements.
 
-> **New in 2.3.2:** the launcher works on more systems: muOS (finds its PortMaster and the `ports/flatout2` folder) and ZyperOS on the GKD Pixel II (no Wayland there); see [Other systems](#other-systems). **New in 2.3.1:** fixes the game falling back to its highest graphics settings on muOS (races could hang while loading on 1 GB consoles). **New in 2.3.0:** [online multiplayer](#online-multiplayer) through OpenSpy, with other consoles and with PC players. **New in 2.2.0:** the port shows its version at launch and tells you when a newer release is out. **New in 2.1.0:** the port accepts other releases of the game (GOG, Steam, retail patch 1.2), see [What you need](#what-you-need). **New in 2.0.0:** [LAN multiplayer](#lan-multiplayer) between consoles and with a Windows PC, and native gamepad support with **analog steering** (progressive d-pad steering on consoles without a stick). [Download it from the Releases](https://github.com/badcats72/flatout2-portmaster/releases/latest).
+> **New in 2.4.0:** PlayStation 2 controls with the console's button letters in the menus, a wider view on screens that are not 4:3, and new options in Options > Game options (frame rate limit, render scale, menus full screen or 4:3); see [Controls](#controls). Contributed by [manuelpllull](https://github.com/manuelpllull). **New in 2.3.2:** the launcher works on more systems: muOS (finds its PortMaster and the `ports/flatout2` folder) and ZyperOS on the GKD Pixel II (no Wayland there); see [Other systems](#other-systems). **New in 2.3.1:** fixes the game falling back to its highest graphics settings on muOS (races could hang while loading on 1 GB consoles). **New in 2.3.0:** [online multiplayer](#online-multiplayer) through OpenSpy, with other consoles and with PC players. **New in 2.2.0:** the port shows its version at launch and tells you when a newer release is out. **New in 2.1.0:** the port accepts other releases of the game (GOG, Steam, retail patch 1.2), see [What you need](#what-you-need). **New in 2.0.0:** [LAN multiplayer](#lan-multiplayer) between consoles and with a Windows PC, and native gamepad support with **analog steering** (progressive d-pad steering on consoles without a stick). [Download it from the Releases](https://github.com/badcats72/flatout2-portmaster/releases/latest).
 
 <!-- SCREENSHOTS: one per console, same place in the game, FPS counter visible -->
 
@@ -84,6 +84,10 @@ If the DLL is missing, the launcher says so when it starts.
 **muOS:** if nothing happens when you start the game, the files lost their "executable" right on the way (a copy from a PC onto muOS's ext4 card can do that). Make `FlatOut 2.sh` and `flatout2/fo2.aarch64` executable over SSH: `chmod +x "/mnt/mmc/ROMS/Ports/FlatOut 2.sh" /mnt/mmc/ports/flatout2/fo2.aarch64`.
 
 The first race after an install or an update can stutter for a moment: the port is filling its shader cache. It does not come back afterwards.
+
+### Updating from 2.x
+
+Replace `FlatOut 2.sh`, `ports/flatout2/fo2.aarch64` and the `ports/flatout2/pad` folder with the new ones. Your game files and your saves stay as they are. 2.4.0 installs the PS2 bindings once over your earlier ones (kept as `Savegame/am<guid>.dat.before-ps2`).
 
 ### Updating from 1.1.0
 
@@ -172,7 +176,7 @@ Up to 8 players over the same Wi-Fi network: in the game, choose Multiplayer, th
 
 ## Version
 
-Current version: **2.3.2**. See the [Releases](https://github.com/badcats72/flatout2-portmaster/releases) for what changed.
+Current version: **2.4.0**. See the [Releases](https://github.com/badcats72/flatout2-portmaster/releases) for what changed.
 
 ## Advanced settings
 
@@ -208,7 +212,7 @@ The code of the port is in this repository, under the MIT license (see `LICENSE`
 
 ## Credits
 
-Bugbear Entertainment and Empire Interactive made the game. The OpenSpy online support comes from [MisterRnobe](https://github.com/MisterRnobe). The R36S launcher profile comes from the community fix by [Coreilabs](https://github.com/coreilabs/flatout2-fix-r36s-darkosEN) (MIT). The recompilation runtime comes from the [NFSU2 recompiled port](https://github.com/manuelpllull/nfsu2-recompiled-r36s) (MIT), built with [pcrecomp](https://github.com/sp00nznet/pcrecomp) (MIT), with MojoShader (zlib) and stb (public domain or MIT). FFmpeg is the console's own. See `THIRD_PARTY_NOTICES.md`.
+Bugbear Entertainment and Empire Interactive made the game. The OpenSpy online support comes from [MisterRnobe](https://github.com/MisterRnobe). The PS2 controls, wider view, render scale, in-game options and effect cache of 2.4.0 come from [manuelpllull](https://github.com/manuelpllull), the author of the NFSU2 port. The R36S launcher profile comes from the community fix by [Coreilabs](https://github.com/coreilabs/flatout2-fix-r36s-darkosEN) (MIT). The recompilation runtime comes from the [NFSU2 recompiled port](https://github.com/manuelpllull/nfsu2-recompiled-r36s) (MIT), built with [pcrecomp](https://github.com/sp00nznet/pcrecomp) (MIT), with MojoShader (zlib) and stb (public domain or MIT). FFmpeg is the console's own. See `THIRD_PARTY_NOTICES.md`.
 
 This project is not affiliated with or endorsed by the game's rights holders. FlatOut is a trademark of its respective owner.
 
