@@ -6,7 +6,40 @@ FlatOut 2 (PC) statically recompiled to native ARM64 Linux, as a PortMaster-styl
 
 **Transparency:** this port was developed entirely with Claude, Anthropic's AI, which wrote the code. My own part was testing it on real consoles, analysing the results and proposing improvements.
 
-> **New in 2.4.1:** steering comes back on its own after a remap in the Controls menu broke it, and the menu text is sharp again on muOS. **New in 2.4.0:** PlayStation 2 controls with the console's button letters in the menus, a wider view on screens that are not 4:3, and new options in Options > Game options (frame rate limit, render scale, menus full screen or 4:3); see [Controls](#controls). Contributed by [manuelpllull](https://github.com/manuelpllull). **New in 2.3.2:** the launcher works on more systems: muOS (finds its PortMaster and the `ports/flatout2` folder) and ZyperOS on the GKD Pixel II (no Wayland there); see [Other systems](#other-systems). **New in 2.3.1:** fixes the game falling back to its highest graphics settings on muOS (races could hang while loading on 1 GB consoles). **New in 2.3.0:** [online multiplayer](#online-multiplayer) through OpenSpy, with other consoles and with PC players. **New in 2.2.0:** the port shows its version at launch and tells you when a newer release is out. **New in 2.1.0:** the port accepts other releases of the game (GOG, Steam, retail patch 1.2), see [What you need](#what-you-need). **New in 2.0.0:** [LAN multiplayer](#lan-multiplayer) between consoles and with a Windows PC, and native gamepad support with **analog steering** (progressive d-pad steering on consoles without a stick). [Download it from the Releases](https://github.com/badcats72/flatout2-portmaster/releases/latest).
+### What's new
+
+[Download the latest version from the Releases](https://github.com/badcats72/flatout2-portmaster/releases/latest).
+
+**2.4.1**
+- Steering comes back on its own after a remap in the Controls menu broke it.
+- Menu text is sharp again on muOS.
+
+**2.4.0** (contributed by [manuelpllull](https://github.com/manuelpllull))
+- PlayStation 2 controls, with the console's button letters in the menus; see [Controls](#controls).
+- A wider view on screens that are not 4:3.
+- New options in Options > Game options: frame rate limit, render scale, menus full screen or 4:3.
+
+**2.3.2**
+- The launcher works on muOS (finds its PortMaster and the `ports/flatout2` folder).
+- The launcher works on ZyperOS on the GKD Pixel II (no Wayland there); see [Other systems](#other-systems).
+
+**2.3.1**
+- Fixes the game falling back to its highest graphics settings on muOS (races could hang while loading on 1 GB consoles).
+
+**2.3.0**
+- [Online multiplayer](#online-multiplayer) through OpenSpy, with other consoles and with PC players.
+
+**2.2.0**
+- The port shows its version at launch.
+- It tells you when a newer release is out.
+
+**2.1.0**
+- The port accepts other releases of the game (GOG, Steam, retail patch 1.2); see [What you need](#what-you-need).
+
+**2.0.0**
+- [LAN multiplayer](#lan-multiplayer) between consoles and with a Windows PC.
+- Native gamepad support with **analog steering**.
+- Progressive d-pad steering on consoles without a stick.
 
 <!-- SCREENSHOTS: one per console, same place in the game, FPS counter visible -->
 
