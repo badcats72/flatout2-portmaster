@@ -156,6 +156,8 @@ wsys() { echo "$2" | $ESUDO tee "$1" > /dev/null 2>&1; }
 
 [ -n "${SDL_VIDEODRIVER:-$DEFAULT_DRIVER}" ] && export SDL_VIDEODRIVER="${SDL_VIDEODRIVER:-$DEFAULT_DRIVER}"
 echo "Video driver: ${SDL_VIDEODRIVER:-SDL default}"
+# Mali's own driver (muOS r20p0 on the H700) garbles 16-bit RGBA5551 textures: menu and HUD text (issue 19).
+[ "$SDL_VIDEODRIVER" = mali ] && export FO2_NO_5551="${FO2_NO_5551:-1}"
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/var/run}"   # PipeWire's socket on Knulli
 [ -n "$sdl_controllerconfig" ] && export SDL_GAMECONTROLLERCONFIG="$sdl_controllerconfig"
 [ "${ANALOG_STICKS:-}" = "0" ] && export FO2_NO_STICKS="${FO2_NO_STICKS:-1}"   # a console without sticks: only its d-pad steers
@@ -221,6 +223,19 @@ if [ "${FO2_DIRECTINPUT_PAD:-1}" != "0" ]; then
   if [ -f "$GAMEDIR/pad/am$PAD_GUID.dat" ] && [ ! -f "$GAMEDIR/gamedata/Savegame/.pad_bindings_v2" ] && [ "${FO2_PAD_LAYOUT:-ps2}" != "pc" ]; then
     [ -f "$BINDINGS" ] && cp -f "$BINDINGS" "$BINDINGS.before-ps2"
     cp -f "$GAMEDIR/pad/am$PAD_GUID.dat" "$BINDINGS" && touch "$GAMEDIR/gamedata/Savegame/.pad_bindings_v2"
+  fi
+  # Steering must stay on the stick's X axis: the d-pad drives that axis only in a race, so a rebind made in the
+  # Controls menu with the d-pad ties steering to the d-pad's buttons instead, and steering then no longer works
+  # (issue 21). The bindings' first two entries are STEER LEFT / STEER RIGHT: object 0x20 / 0x11, type 0 (X axis).
+  # When they are anything else, or with FO2_RESET_PAD=1 in fo2.env, the default bindings go back in (the old file
+  # is kept as .before-reset).
+  if [ -f "$GAMEDIR/pad/am$PAD_GUID.dat" ] && [ -f "$BINDINGS" ]; then
+    steer=$(od -A n -t x1 -j 20 -N 24 "$BINDINGS" 2>/dev/null | tr -d ' \n')
+    if [ "${FO2_RESET_PAD:-0}" = "1" ] || { [ -n "$steer" ] && [ "${steer:0:2}${steer:8:2}${steer:32:2}${steer:40:2}" != "20001100" ]; }; then
+      echo "Pad bindings: steering not on the stick's X axis (or FO2_RESET_PAD=1): default bindings restored"
+      cp -f "$BINDINGS" "$BINDINGS.before-reset"
+      cp -f "$GAMEDIR/pad/am$PAD_GUID.dat" "$BINDINGS"
+    fi
   fi
 elif [ -f "$OPTIONS" ]; then
   sed -i 's/^\(Settings\.Control\.Controller *= *\)[0-9]*/\10/' "$OPTIONS"
@@ -317,6 +332,9 @@ if [ -n "$UPDATE_PID" ]; then
   kill "$UPDATE_PID" 2>/dev/null
   LATEST=$(cat "$UPDATE_TMP" 2>/dev/null); rm -f "$UPDATE_TMP"
   CURRENT=$(./fo2.aarch64 --version 2>/dev/null)
+  # A release that changed only this launcher (2.4.1) keeps the binary before it: the newer of the two is this port's.
+  LAUNCHER_VERSION=2.4.1
+  [ -z "$CURRENT" ] || ! newer "$LAUNCHER_VERSION" "$CURRENT" || CURRENT=$LAUNCHER_VERSION
   if [ -n "$LATEST" ] && [ -n "$CURRENT" ] && newer "$LATEST" "$CURRENT"; then
     export FO2_UPDATE_AVAILABLE="v$LATEST"
     echo "Update available: v$LATEST (this port: v$CURRENT)"

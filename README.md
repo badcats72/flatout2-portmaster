@@ -6,7 +6,7 @@ FlatOut 2 (PC) statically recompiled to native ARM64 Linux, as a PortMaster-styl
 
 **Transparency:** this port was developed entirely with Claude, Anthropic's AI, which wrote the code. My own part was testing it on real consoles, analysing the results and proposing improvements.
 
-> **New in 2.4.0:** PlayStation 2 controls with the console's button letters in the menus, a wider view on screens that are not 4:3, and new options in Options > Game options (frame rate limit, render scale, menus full screen or 4:3); see [Controls](#controls). Contributed by [manuelpllull](https://github.com/manuelpllull). **New in 2.3.2:** the launcher works on more systems: muOS (finds its PortMaster and the `ports/flatout2` folder) and ZyperOS on the GKD Pixel II (no Wayland there); see [Other systems](#other-systems). **New in 2.3.1:** fixes the game falling back to its highest graphics settings on muOS (races could hang while loading on 1 GB consoles). **New in 2.3.0:** [online multiplayer](#online-multiplayer) through OpenSpy, with other consoles and with PC players. **New in 2.2.0:** the port shows its version at launch and tells you when a newer release is out. **New in 2.1.0:** the port accepts other releases of the game (GOG, Steam, retail patch 1.2), see [What you need](#what-you-need). **New in 2.0.0:** [LAN multiplayer](#lan-multiplayer) between consoles and with a Windows PC, and native gamepad support with **analog steering** (progressive d-pad steering on consoles without a stick). [Download it from the Releases](https://github.com/badcats72/flatout2-portmaster/releases/latest).
+> **New in 2.4.1:** steering comes back on its own after a remap in the Controls menu broke it, and the menu text is sharp again on muOS. **New in 2.4.0:** PlayStation 2 controls with the console's button letters in the menus, a wider view on screens that are not 4:3, and new options in Options > Game options (frame rate limit, render scale, menus full screen or 4:3); see [Controls](#controls). Contributed by [manuelpllull](https://github.com/manuelpllull). **New in 2.3.2:** the launcher works on more systems: muOS (finds its PortMaster and the `ports/flatout2` folder) and ZyperOS on the GKD Pixel II (no Wayland there); see [Other systems](#other-systems). **New in 2.3.1:** fixes the game falling back to its highest graphics settings on muOS (races could hang while loading on 1 GB consoles). **New in 2.3.0:** [online multiplayer](#online-multiplayer) through OpenSpy, with other consoles and with PC players. **New in 2.2.0:** the port shows its version at launch and tells you when a newer release is out. **New in 2.1.0:** the port accepts other releases of the game (GOG, Steam, retail patch 1.2), see [What you need](#what-you-need). **New in 2.0.0:** [LAN multiplayer](#lan-multiplayer) between consoles and with a Windows PC, and native gamepad support with **analog steering** (progressive d-pad steering on consoles without a stick). [Download it from the Releases](https://github.com/badcats72/flatout2-portmaster/releases/latest).
 
 <!-- SCREENSHOTS: one per console, same place in the game, FPS counter visible -->
 
@@ -119,7 +119,7 @@ The buttons follow the PlayStation 2 release of the game, by position: the botto
 
 The new bindings are installed once over the earlier ones (kept as `Savegame/am<guid>.dat.before-ps2`). `FO2_PAD_LAYOUT=pc` keeps the earlier layout (L2 shifts down).
 
-The game's own Options > Controls menu can remap the controls and set the steering's dead zone, saturation and sensitivity. Your changes are kept.
+The game's own Options > Controls menu can remap the controls and set the steering's dead zone, saturation and sensitivity. Your changes are kept. Steering, though, must stay on the stick: on a console without one, the d-pad only acts as the stick in a race, so remapping STEER LEFT / RIGHT in the menu would put it on the d-pad's buttons, and the car would no longer steer. If that happens, the launcher puts the default bindings back at the next launch (your file is kept as `Savegame/am<guid>.dat.before-reset`). `FO2_RESET_PAD=1` in `fo2.env` resets all the bindings on purpose.
 
 - **Options > Controller options > Face buttons:** *Swapped* exchanges A/B and X/Y, for systems that report them the other way round (the same as Select + L1).
 - **Options > Game options > Render scale:** 100% (the screen's own resolution), 90, 75 or 50%, each shown with the size it gives. The default is 100%, except 90% on the RG34XX-SP (648x432, as before). It applies at the next start (`render_scale.txt`). A lower scale is faster and softer.
@@ -176,7 +176,7 @@ Up to 8 players over the same Wi-Fi network: in the game, choose Multiplayer, th
 
 ## Version
 
-Current version: **2.4.0**. See the [Releases](https://github.com/badcats72/flatout2-portmaster/releases) for what changed.
+Current version: **2.4.1**. See the [Releases](https://github.com/badcats72/flatout2-portmaster/releases) for what changed.
 
 ## Advanced settings
 
@@ -198,6 +198,7 @@ Optional file `ports/flatout2/fo2.env`, one `VARIABLE=value` per line:
 | `FO2_NO_STICKS=1` | Ignore the stick axes (set by the launcher when PortMaster says the console has no sticks) |
 | `FO2_DPAD_RAMP_MS=150` | Time for the d-pad to reach full steering, in milliseconds (0: at once) |
 | `FO2_DIRECTINPUT_PAD=0` | Keyboard controls of 1.x (digital steering) instead of the gamepad |
+| `FO2_RESET_PAD=1` | Put the default control bindings back at every launch (remove the line afterwards to keep your own) |
 | `FO2_LAN=0` | LAN off |
 | `FO2_ONLINE=0` | Online entry taken out of the multiplayer menu |
 | `FO2_WIFI_AWAKE=0` | Leave the Wi-Fi's power saving on during LAN games |
