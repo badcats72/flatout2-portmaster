@@ -1,0 +1,27 @@
+{
+  "$schema": "https://recomp.fyi/schema/v1.json",
+  "game": "FlatOut 2",
+  "wikidata": "Q1355158",
+  "system": "PC (Windows)",
+  "type": "recomp",
+  "project": "FlatOut 2 ARM64 port",
+  "status": "released",
+  "targets": ["Linux (ARM64)"],
+  "toolchain": "pcrecomp",
+  "approach": "Static recompilation of FlatOut2.exe to ARM64 Linux, Direct3D 9 on OpenGL ES, run as a PortMaster port on handhelds.",
+  "original": [
+    {
+      "revision": "1.2 (Zoom Platform v2.1.0.9, the tested exe)",
+      "sha1": "6393ea82c4de7b2b8985174019412d29360bbad9",
+      "files": [{"name": "d3dx9_30.dll"}]
+    },
+    {
+      "revision": "1.2 (GOG, Steam, retail with patch 1.2)",
+      "files": [{"name": "d3dx9_30.dll"}]
+    }
+  ],
+  "maintainers": [{"name": "badcats72", "link": "https://github.com/badcats72"}],
+  "help": ["A GameSpy-compatible server for online play, since OpenSpy closed"],
+  "links": [{"label": "Releases", "url": "https://github.com/badcats72/flatout2-portmaster/releases"}],
+  "notes": "Tested on the Anbernic RG34XX-SP (Knulli, ROCKNIX, muOS), RG351P and GKD Pixel II. LAN multiplayer works; online needs a GameSpy replacement server. The launcher is FlatOut 2.sh in the release zip."
+}
