@@ -22,6 +22,10 @@
   ],
   "maintainers": [{"name": "badcats72", "link": "https://github.com/badcats72"}],
   "help": ["A GameSpy-compatible server for online play, since OpenSpy closed"],
+  "launchers": [
+    {"path": "port/FlatOut 2.sh"},
+    {"path": "FlatOut 2.sh", "in": "release"}
+  ],
   "links": [{"label": "Releases", "url": "https://github.com/badcats72/flatout2-portmaster/releases"}],
   "notes": "Tested on the Anbernic RG34XX-SP (Knulli, ROCKNIX, muOS), RG351P and GKD Pixel II. LAN multiplayer works; online needs a GameSpy replacement server. The launcher is FlatOut 2.sh in the release zip."
 }
