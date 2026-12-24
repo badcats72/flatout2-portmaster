@@ -946,6 +946,35 @@ int main(int argc, char** argv) {
             }
         }
 
+        // FO2_PADCMD=/path (testing over SSH): a pad button name written to that file ("a", "dpdown"...) is pressed for
+        // 300 ms, then the file is removed, so a test script can walk the menus while it watches the screen.
+        {
+            static const char* cmdPath = std::getenv("FO2_PADCMD");
+            static auto lastPoll = std::chrono::steady_clock::now();
+            static auto releaseAt = lastPoll;
+            static int heldButton = -1;
+            const auto now = std::chrono::steady_clock::now();
+            if (cmdPath && heldButton >= 0 && now >= releaseAt) {
+                g_gamepad.button(static_cast<uint8_t>(heldButton), false, fo2InRace(), padSetKey); publishGamepad();
+                heldButton = -1;
+            }
+            if (cmdPath && heldButton < 0 && now - lastPoll >= std::chrono::milliseconds(100)) {
+                lastPoll = now;
+                if (FILE* f = std::fopen(cmdPath, "r")) {
+                    char name[32] = {};
+                    const bool got = std::fscanf(f, "%31s", name) == 1;
+                    std::fclose(f);
+                    std::remove(cmdPath);
+                    const int b = got ? SDL_GameControllerGetButtonFromString(name) : SDL_CONTROLLER_BUTTON_INVALID;
+                    if (b != SDL_CONTROLLER_BUTTON_INVALID) {
+                        std::printf("[NFSU2 PAD] padcmd %s\n", name);
+                        g_gamepad.button(static_cast<uint8_t>(b), true, fo2InRace(), padSetKey); publishGamepad();
+                        heldButton = b; releaseAt = now + std::chrono::milliseconds(300);
+                    }
+                }
+            }
+        }
+
         // FO2_AUTORESET=8 (testing): every 8 s of race, taps the reset-car button, so an unattended car that hit
         // a wall goes back on the track instead of measuring a parked car's frame rate.
         {

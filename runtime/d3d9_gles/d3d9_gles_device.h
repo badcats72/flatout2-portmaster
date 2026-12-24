@@ -227,6 +227,10 @@ public:
     // set it. false = not drawn (no GLES 3, or no instanced variant): draw them one by one.
     bool drawIndexedInstanced(D3DPRIMITIVETYPE type, INT baseVertex, UINT minVertex, UINT numVertices, UINT startIndex, UINT primitives,
                               const uint16_t* registers, uint32_t count, uint32_t instances, const float* data);
+    // Several triangle-list DrawIndexedPrimitive calls with nothing changed between them (d3d9_render_thread.inc batches
+    // them): their indices, with each draw's base vertex added, copied into one stream buffer and drawn by one GL call.
+    // draws: 5 values each (base vertex, min vertex, vertex count, start index, primitives).
+    void drawIndexedMerged(const uint32_t* draws, size_t count);
 private:
     struct Instancing {
         bool initialized = false, available = false;
@@ -256,6 +260,8 @@ private:
     void patchParticleStrip(D3DPRIMITIVETYPE type, UINT start, UINT vertices);
     void noteUnimplemented(const char* what);
     void resetStateDefaults();
+    void initGL(const D3DPRESENT_PARAMETERS& params);   // the context and the GL objects of a new device (on the GL thread when there is one)
+    void teardownGL();
     void captureAll(StateBlockData& d, D3DSTATEBLOCKTYPE type);
     void applyBlock(const StateBlockData& d);
     StateBlockData* recording() { return m_recording; }
@@ -284,6 +290,7 @@ private:
     // rotated panel): the game draws into this texture and Present scales it onto the window (letterboxed).
     // 0 when the sizes match: the game then draws straight into the window, as before.
     GLuint m_bbFbo = 0, m_bbTex = 0, m_bbDepth = 0;
+    GLuint m_mergeIBO = 0; size_t m_mergeIBOUsed = 0; std::vector<uint8_t> m_mergeIndices;   // drawIndexedMerged's stream
     // D3DSWAPEFFECT_COPY with the presenter thread: the game keeps drawing into this one buffer (it relies on
     // the previous frame staying there) and each Present copies it into the presenter's slot.
     GLuint m_keepFbo = 0, m_keepTex = 0;
@@ -328,27 +335,44 @@ private:
 // -----------------------------------------------------------------------------
 // State blocks
 // -----------------------------------------------------------------------------
+// The states a block holds, in insertion order. A vector of pairs instead of a hash map: the game's blocks hold a few
+// entries each and are captured and applied ~150 times a frame, where walking scattered hash nodes cost ~4% of the
+// render thread. operator[] finds or appends (linear: only used while recording or creating a block).
+template <typename K, typename V>
+struct SbMap {
+    std::vector<std::pair<K, V>> v;
+    V& operator[](K k) {
+        for (auto& p : v) if (p.first == k) return p.second;
+        v.emplace_back(k, V{});
+        return v.back().second;
+    }
+    size_t size() const { return v.size(); }
+    auto begin() { return v.begin(); }
+    auto end() { return v.end(); }
+    auto begin() const { return v.begin(); }
+    auto end() const { return v.end(); }
+};
 struct IDirect3DDevice9GLES::StateBlockData {
-    std::unordered_map<DWORD, DWORD> rs;
-    std::unordered_map<DWORD, DWORD> ss[kMaxStages];
-    std::unordered_map<DWORD, DWORD> tss[kMaxTSS];
-    std::unordered_map<DWORD, IDirect3DBaseTexture9*> textures;
+    SbMap<DWORD, DWORD> rs;
+    SbMap<DWORD, DWORD> ss[kMaxStages];
+    SbMap<DWORD, DWORD> tss[kMaxTSS];
+    SbMap<DWORD, IDirect3DBaseTexture9*> textures;
     bool hasVS = false, hasPS = false;
     IDirect3DVertexShader9GLES* vs = nullptr;
     IDirect3DPixelShader9GLES* ps = nullptr;
-    std::unordered_map<UINT, std::array<float, 4>> vsF, psF;
-    std::unordered_map<UINT, std::array<int, 4>> vsI, psI;
-    std::unordered_map<UINT, BOOL> vsB, psB;
+    SbMap<UINT, std::array<float, 4>> vsF, psF;
+    SbMap<UINT, std::array<int, 4>> vsI, psI;
+    SbMap<UINT, BOOL> vsB, psB;
     bool hasDecl = false, hasFVF = false;
     IDirect3DVertexDeclaration9GLES* decl = nullptr;
     DWORD fvf = 0;
-    std::unordered_map<UINT, StreamBinding> streams;
+    SbMap<UINT, StreamBinding> streams;
     bool hasIB = false;
     IDirect3DIndexBuffer9GLES* ib = nullptr;
     bool hasViewport = false, hasScissor = false;
     D3DVIEWPORT9 viewport{};
     RECT scissor{};
-    std::unordered_map<DWORD, Matrix4> transforms;
+    SbMap<DWORD, Matrix4> transforms;
 };
 
 class IDirect3DStateBlock9GLES : public D3D9ComObject<IDirect3DStateBlock9> {

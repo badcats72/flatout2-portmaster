@@ -497,6 +497,13 @@ void hostByName(){
     else{
         std::string lookup=name;
         if(name=="ea.com"||net::endsWith(name,".ea.com"))lookup=onlineServer;
+        // FlatOut 2's GameSpy hosts (openspy.net in the Zoom exe, gamespy.com in the others: flatout2pc.ms1.…,
+        // natneg1.…, gpcm.…) on a server named in FO2_ONLINE_SERVER (fo2.env), once OpenSpy closed (December 2026):
+        // GameSpy replacements keep its host names under their own domain, so only the domain changes.
+        static const std::string gamespyServer=[]{const char* e=std::getenv("FO2_ONLINE_SERVER");return e?lower(e):std::string();}();
+        if(!gamespyServer.empty())
+            for(const char* domain:{"openspy.net","gamespy.com"})
+                if(name==domain||net::endsWith(name,std::string(".")+domain)){lookup=name.substr(0,name.size()-std::strlen(domain))+gamespyServer;break;}
         addrinfo hints{};hints.ai_family=AF_INET;hints.ai_socktype=SOCK_STREAM;
         addrinfo* result=nullptr;
         int status=net::released([&]{return ::getaddrinfo(lookup.c_str(),nullptr,&hints,&result);});

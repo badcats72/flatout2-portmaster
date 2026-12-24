@@ -4,11 +4,14 @@
 #include <set>
 #include <algorithm>
 #include <vector>
+#include <cstdlib>
+#include <cstdio>
+#include <execinfo.h>
 
 // Guest heap addresses and opaque handles never depend on host malloc pointers.
 // Calls are serialized by the guest machine lock.
 class GuestHeaps {
-    struct Block { uint32_t capacity, requested; };
+    struct Block { uint32_t capacity, requested, caller = 0; };   // caller: the guest return address of the allocation (FO2_HEAP_STATS=2)
     struct Heap { uint32_t options, maximum; uint64_t live{}; std::map<uint32_t,Block> blocks; };
     GuestMemory& memory_;
 public:
@@ -46,6 +49,10 @@ private:
     }
 public:
     static constexpr uint32_t process=0xf0000100u;
+    // FO2_HEAP_STATS=2 (tests): where each block was allocated from (set by the runtime: the guest return address).
+    uint32_t (*callerOf)() = nullptr;
+    // Called before a block is freed (the music files: its pages go back to plain memory).
+    void (*onFree)(uint32_t address,uint32_t capacity) = nullptr;
     explicit GuestHeaps(GuestMemory& memory):memory_(memory) {
         heaps_.emplace(process,Heap{0,0,0,{}});
         addFree(firstArena,firstArenaEnd-firstArena); addFree(secondArena,secondArenaSize);
@@ -56,7 +63,7 @@ public:
     }
     bool destroy(uint32_t heap) {
         auto h=heaps_.find(heap); if (h==heaps_.end() || heap==process) return false;
-        for (auto& b:h->second.blocks) release(b.first,b.second.capacity);
+        for (auto& b:h->second.blocks) { if(onFree) onFree(b.first,b.second.capacity); release(b.first,b.second.capacity); }
         heaps_.erase(h); return true;
     }
     uint32_t alloc(uint32_t heap,uint32_t flags,uint32_t bytes) {
@@ -64,15 +71,23 @@ public:
         uint64_t capacity=(uint64_t(std::max(bytes,1u))+15)&~uint64_t(15);
         if (capacity>UINT32_MAX || (h->second.maximum &&
             (bytes>=0x7fff8u || h->second.live+capacity>h->second.maximum))) return 0;
-        auto fit=bySize_.lower_bound({static_cast<uint32_t>(capacity),0u});
+        // Blocks of 1 MB and more start on a page: their whole pages can then be replaced by a file mapping (the music,
+        // guest_runtime.cpp musicFiles). The leading gap goes back to the free list.
+        const bool pageAligned=capacity>=(1u<<20);
+        auto fit=bySize_.lower_bound({static_cast<uint32_t>(capacity+(pageAligned?4096u:0u)),0u});
         if(fit==bySize_.end()) {
             if ((flags|h->second.options)&4) throw std::bad_alloc();
             return 0;
         }
-        uint32_t address=fit->second, remaining=fit->first-static_cast<uint32_t>(capacity);
+        const uint32_t start=fit->second, span=fit->first;
+        const uint32_t address=pageAligned?((start+4095u)&~4095u):start, lead=address-start;
+        const uint32_t remaining=span-lead-static_cast<uint32_t>(capacity);
         memory_.commit(address,capacity);
-        eraseFree(free_.find(address)); if(remaining) addFree(address+static_cast<uint32_t>(capacity),remaining);
-        h->second.blocks[address]={static_cast<uint32_t>(capacity),bytes}; h->second.live+=capacity;
+        eraseFree(free_.find(start)); if(lead) addFree(start,lead); if(remaining) addFree(address+static_cast<uint32_t>(capacity),remaining);
+        h->second.blocks[address]={static_cast<uint32_t>(capacity),bytes,callerOf?callerOf():0u}; h->second.live+=capacity;
+        { static const bool trace=[]{const char* e=std::getenv("FO2_HEAP_STATS");return e&&(e[0]=='1'||e[0]=='2');}();
+          if(trace&&capacity>=(1u<<20)) std::printf("[FO2 HEAP] alloc %u KB at %08x, heap %08x, flags %x, from %08x\n",unsigned(capacity>>10),address,heap,flags|h->second.options,callerOf?callerOf():0u); }
+        if(callerOf&&capacity>=(1u<<20)){void* bt[12];const int n=backtrace(bt,12);std::printf("[FO2 HEAP] bt %u KB:",unsigned(capacity>>10));for(int i=0;i<n;++i)std::printf(" %lx",(unsigned long)reinterpret_cast<uintptr_t>(bt[i]));std::printf("\n");}
         if(flags&8) std::memset(memory_.address(address,capacity),0,capacity);
         return address;
     }
@@ -80,8 +95,19 @@ public:
         auto h=heaps_.find(heap); if(h==heaps_.end()) return false;
         if(!address) return true;
         auto b=h->second.blocks.find(address); if(b==h->second.blocks.end()) return false;
+        if(onFree) onFree(address,b->second.capacity);
         release(address,b->second.capacity); h->second.live-=b->second.capacity; h->second.blocks.erase(b); return true;
     }
+    // Test statistics: bytes in live blocks, blocks, and the highest used address of each arena.
+    void stats(uint64_t& live,uint64_t& blocks,uint32_t& top1,uint32_t& top2) const {
+        live=0;blocks=0;top1=firstArena;top2=secondArena;
+        for(auto& h:heaps_) for(auto& b:h.second.blocks) {
+            live+=b.second.capacity;++blocks;const uint32_t end=b.first+b.second.capacity;
+            if(b.first<firstArenaEnd) top1=std::max(top1,end); else top2=std::max(top2,end);
+        }
+    }
+    // Test statistics: live bytes and blocks by allocating caller (FO2_HEAP_STATS=2).
+    template<class F> void eachBlock(F&& f) const { for(auto& h:heaps_) for(auto& b:h.second.blocks) f(b.first,b.second.capacity,b.second.caller); }
     uint32_t size(uint32_t heap,uint32_t address) const {
         auto h=heaps_.find(heap); if(h==heaps_.end()) return UINT32_MAX;
         auto b=h->second.blocks.find(address); return b==h->second.blocks.end()?UINT32_MAX:b->second.capacity;
@@ -104,7 +130,7 @@ public:
             memory_.commit(address,capacity); eraseFree(adjacent);
             if(remaining) addFree(address+static_cast<uint32_t>(capacity),remaining);
             if(flags&8) std::memset(memory_.address(address+old.requested,bytes-old.requested),0,bytes-old.requested);
-            h->second.live+=capacity-old.capacity; b->second={static_cast<uint32_t>(capacity),bytes}; return address;
+            h->second.live+=capacity-old.capacity; b->second.capacity=static_cast<uint32_t>(capacity); b->second.requested=bytes; return address;
         }
         if(flags&16) return 0;
         uint32_t moved=alloc(heap,flags,bytes); if(!moved) return 0;

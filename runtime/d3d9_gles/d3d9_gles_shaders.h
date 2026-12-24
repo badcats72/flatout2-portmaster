@@ -146,7 +146,8 @@ struct ProgramBinaryCache {
         if (good) { data.resize(hdr[2]); good = std::fread(data.data(), 1, data.size(), f) == data.size(); }
         std::fclose(f);
         if (!good) return false;
-        load(prog, hdr[1], data.data(), static_cast<GLint>(data.size()));
+        if (gldefer::recording()) gldefer::call("glProgramBinaryOES", [&] { load(prog, hdr[1], data.data(), static_cast<GLint>(data.size())); });
+        else load(prog, hdr[1], data.data(), static_cast<GLint>(data.size()));
         GLint linked = 0;
         glGetProgramiv(prog, GL_LINK_STATUS, &linked);
         if (!linked) { ++rejected; std::remove(path(key).c_str()); return false; }
@@ -164,7 +165,8 @@ struct ProgramBinaryCache {
         if (len <= 0) return;
         std::vector<uint8_t> data(static_cast<size_t>(len));
         GLsizei got = 0; GLenum format = 0;
-        get(prog, len, &got, &format, data.data());
+        if (gldefer::recording()) gldefer::call("glGetProgramBinaryOES", [&] { get(prog, len, &got, &format, data.data()); });
+        else get(prog, len, &got, &format, data.data());
         if (got <= 0) return;
         const std::string final_ = path(key), tmp = final_ + ".tmp";
         FILE* f = std::fopen(tmp.c_str(), "wb");

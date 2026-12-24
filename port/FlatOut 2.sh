@@ -138,7 +138,6 @@ case "$MODEL" in
            export FO2_SWAP_ABXY="${FO2_SWAP_ABXY:-1}"                       # its mapping has A/B and X/Y the other way round
            export FO2_VIDEO_THREADS="${FO2_VIDEO_THREADS:-3}" FO2_VIDEO_FAST="${FO2_VIDEO_FAST:-1}" ;;   # lighter video decoding
   *RG34XX*) DEFAULT_CAP=60   # RG34XX-SP: Knulli and muOS (Mali's own driver), ROCKNIX (Wayland)
-           export FO2_RENDER_SCALE="${FO2_RENDER_SCALE:-90}"               # 648x432 as before 2.4: 720x480 costs frames
            if has_wayland; then DEFAULT_DRIVER=wayland; else DEFAULT_DRIVER=mali; fi ;;
   *)  # A console nobody has tested: SDL picks the video driver (mali when there is no DRM device), the frame rate
       # limit is the prudent one.
@@ -332,9 +331,6 @@ if [ -n "$UPDATE_PID" ]; then
   kill "$UPDATE_PID" 2>/dev/null
   LATEST=$(cat "$UPDATE_TMP" 2>/dev/null); rm -f "$UPDATE_TMP"
   CURRENT=$(./fo2.aarch64 --version 2>/dev/null)
-  # A release that changed only this launcher (2.4.1) keeps the binary before it: the newer of the two is this port's.
-  LAUNCHER_VERSION=2.4.1
-  [ -z "$CURRENT" ] || ! newer "$LAUNCHER_VERSION" "$CURRENT" || CURRENT=$LAUNCHER_VERSION
   if [ -n "$LATEST" ] && [ -n "$CURRENT" ] && newer "$LATEST" "$CURRENT"; then
     export FO2_UPDATE_AVAILABLE="v$LATEST"
     echo "Update available: v$LATEST (this port: v$CURRENT)"

@@ -100,6 +100,7 @@ struct SamplerParamCache {
 // Memory accounting for the [NFSU2 PERF] report (the R36S has 1 GB of RAM for everything).
 inline std::atomic<int64_t> g_texShadowBytes{0};   // CPU copies of texture levels held by surfaces
 inline std::atomic<int64_t> g_texGLBytes{0};       // GL texture storage (RGBA8) we asked the driver for
+inline std::atomic<int64_t> g_vbCpuBytes{0}, g_ibCpuBytes{0}, g_vbCount{0}, g_ibCount{0}, g_dynVbCount{0};   // CPU copies of vertex / index buffers (test report)
 inline std::atomic<int64_t> g_texRelocks{0};       // locks of a texture level that was already uploaded
 inline std::atomic<int64_t> g_texReadbackFails{0}; // re-locks whose previous contents could not be read back
 // Buffer updates (cumulative): count, bytes written, and size of the whole buffer they landed in (what a
@@ -657,7 +658,9 @@ private:
 #ifndef GL_MAP_UNSYNCHRONIZED_BIT
 #define GL_MAP_UNSYNCHRONIZED_BIT 0x0020
 #endif
+#ifdef __ANDROID__
 extern "C" void* SDL_GL_GetProcAddress(const char* proc);
+#endif
 struct GlesBufferMapping {
     void* (*map)(GLenum, GLintptr, GLsizeiptr, GLbitfield) = nullptr;
     GLboolean (*unmap)(GLenum) = nullptr;
@@ -667,6 +670,12 @@ struct GlesBufferMapping {
     }
 };
 inline const GlesBufferMapping& glesBufferMapping() { static const GlesBufferMapping m; return m; }
+// The flags of the unsynchronized writes. FO2_MAP_INVALIDATE=0 leaves out GL_MAP_INVALIDATE_RANGE_BIT (test: Mesa may give an
+// invalidated range a staging buffer of its own).
+inline GLbitfield glesWriteMapFlags() {
+    static const GLbitfield f = [] { const char* e = std::getenv("FO2_MAP_INVALIDATE"); return GLbitfield(GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT | ((e && e[0] == '0') ? 0 : GL_MAP_INVALIDATE_RANGE_BIT)); }();
+    return f;
+}
 extern "C" uint32_t getD3D9PresentCount();
 // What a buffer's storage is still needed for. NOOVERWRITE promises that the range is not read by draws
 // still pending, but FlatOut 2 rewrites its HUD quads in place with NOOVERWRITE, within a frame and from one
@@ -696,6 +705,17 @@ struct GlesBufferUse {
         drawLo = std::min(drawLo, lo); drawHi = std::max(drawHi, hi);
     }
 };
+// GL thread: bytes for [offset, offset + size) of the buffer bound to target, copied now and written there unsynchronized
+// (mapped, or glBufferSubData when mapping fails), as the render thread did itself before.
+inline void glesWriteRange(GLenum target, UINT offset, UINT size, const uint8_t* src) {
+    const GLbitfield flags = glesWriteMapFlags();
+    gldefer::postData(src, size, [target, offset, size, flags](const void* p) {
+        const GlesBufferMapping& gl = glesBufferMapping();
+        void* dst = gl.map(target, offset, size, flags);
+        if (dst) { std::memcpy(dst, p, size); if (gl.unmap(target)) return; }
+        glBufferSubData(target, offset, size, p);
+    });
+}
 inline uint64_t& glesOrphanCount() { static uint64_t n = 0; return n; }
 // particle strips (IDirect3DDevice9GLES::patchParticleStrip): seen, flat (HUD), patched draws, patched vertices
 inline uint64_t* glesParticleStats() { static uint64_t s[4] = {}; return s; }
@@ -717,8 +737,12 @@ inline void glesUploadLockedRange(GLenum target, UINT length, UINT offset, UINT 
     }
     if (use.lazy) { use.lazyInvalidate(offset, size); return; }   // the draws that read these bytes upload them
     const GlesBufferMapping& gl = glesBufferMapping();
+    if (useFlags && (lockFlags & D3DLOCK_NOOVERWRITE) && size && gl.map && gl.unmap && gldefer::recording()) {
+        glesWriteRange(target, offset, size, data + offset);   // GL thread: mapped there, from a copy
+        return;
+    }
     if (useFlags && (lockFlags & D3DLOCK_NOOVERWRITE) && size && gl.map && gl.unmap) {
-        void* dst = gl.map(target, offset, size, GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT | GL_MAP_INVALIDATE_RANGE_BIT);
+        void* dst = gl.map(target, offset, size, glesWriteMapFlags());
         if (dst) {
             std::memcpy(dst, data + offset, size);
             if (gl.unmap(target)) return;
@@ -741,9 +765,12 @@ inline void GlesBufferUse::ensureValid(GLenum target, UINT lo, UINT hi, const ui
         UINT q = p;
         while (q <= last && q / 64 < validBits.size() && !(validBits[q / 64] >> (q % 64) & 1)) { validBits[q / 64] |= 1ull << (q % 64); ++q; }
         const UINT from = p * 1024, to = std::min<UINT>(q * 1024, length);
-        void* dst = gl.map(target, from, to - from, GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT | GL_MAP_INVALIDATE_RANGE_BIT);
-        if (dst) { std::memcpy(dst, data + from, to - from); gl.unmap(target); }
-        else glBufferSubData(target, from, to - from, data + from);
+        if (gldefer::recording()) glesWriteRange(target, from, to - from, data + from);
+        else {
+            void* dst = gl.map(target, from, to - from, glesWriteMapFlags());
+            if (dst) { std::memcpy(dst, data + from, to - from); gl.unmap(target); }
+            else glBufferSubData(target, from, to - from, data + from);
+        }
         glesLazyBytes() += to - from;
         p = q;
     }
@@ -756,7 +783,7 @@ class IDirect3DVertexBuffer9GLES : public D3D9ComObject<IDirect3DVertexBuffer9> 
 public:
     IDirect3DVertexBuffer9GLES(UINT length, DWORD usage, DWORD fvf, D3DPOOL pool)
         : m_length(length), m_usage(usage), m_fvf(fvf), m_pool(pool) {
-        m_data.resize(length, 0);
+        m_data.resize(length, 0); g_vbCpuBytes += length; ++g_vbCount; if (usage & D3DUSAGE_DYNAMIC) ++g_dynVbCount;
         if (!g_glesDeferBufferGL) ensureGL(false);
     }
     // The GL buffer: at creation, or (bridge-created on the game thread) at first use on the render thread,
@@ -769,7 +796,7 @@ public:
         glBindBuffer(GL_ARRAY_BUFFER, 0);
     }
 
-    ~IDirect3DVertexBuffer9GLES() override {
+    ~IDirect3DVertexBuffer9GLES() override { g_vbCpuBytes -= m_length; --g_vbCount; if (m_usage & D3DUSAGE_DYNAMIC) --g_dynVbCount;
         if (m_vbo) glDeleteBuffers(1, &m_vbo);
         for (auto& variant : m_swizzledColors) {
             if (variant.buffer) glDeleteBuffers(1, &variant.buffer);
@@ -869,7 +896,8 @@ public:
                 color[3] = source[3];
             }
             GLint previousArrayBuffer = 0;
-            glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &previousArrayBuffer);
+            if (gldefer::recording()) previousArrayBuffer = static_cast<GLint>(gldefer::g_client.arrayBuffer);   // known: no wait
+            else glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &previousArrayBuffer);
             glBindBuffer(GL_ARRAY_BUFFER, found->buffer);
             glBufferData(GL_ARRAY_BUFFER, rgba.size(), rgba.data(),
                          (m_usage & D3DUSAGE_DYNAMIC) ? GL_DYNAMIC_DRAW : GL_STATIC_DRAW);
@@ -912,7 +940,7 @@ class IDirect3DIndexBuffer9GLES : public D3D9ComObject<IDirect3DIndexBuffer9> {
 public:
     IDirect3DIndexBuffer9GLES(UINT length, DWORD usage, D3DFORMAT format, D3DPOOL pool)
         : m_length(length), m_usage(usage), m_format(format), m_pool(pool) {
-        m_data.resize(length, 0);
+        m_data.resize(length, 0); g_ibCpuBytes += length; ++g_ibCount;
         if (!g_glesDeferBufferGL) ensureGL(false);
     }
     void ensureGL(bool withData = true) const {
@@ -923,7 +951,7 @@ public:
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
     }
 
-    ~IDirect3DIndexBuffer9GLES() override {
+    ~IDirect3DIndexBuffer9GLES() override { g_ibCpuBytes -= m_length; --g_ibCount;
         if (m_ibo) glDeleteBuffers(1, &m_ibo);
     }
 

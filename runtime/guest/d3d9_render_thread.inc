@@ -237,11 +237,17 @@ UINT vertexCount(D3DPRIMITIVETYPE t,UINT n){
 }
 float f32(uint32_t bits){float v;std::memcpy(&v,&bits,4);return v;}
 
+// The end of a frame for the game thread (it may then reuse that frame's arena): with the GL thread, once that thread has run
+// the frame (d3d9_gles gl_defer.h), not when this thread has recorded it.
+extern "C" bool glesGLThreadOn();
+extern "C" void glesGLThreadPost(void (*fn)(void*),void* arg);
+extern "C" void glesGLThreadKick();
+static void presentDone(void*){presentsDone.fetch_add(1,std::memory_order_release);{std::lock_guard<std::mutex> l(doneMutex);}doneCv.notify_all();}
 void execDevice(const Cmd& c){
     auto d=static_cast<IDirect3DDevice9*>(c.obj);const uint32_t* a=c.a;
     switch(c.method){
     case 17:d->Present(static_cast<const RECT*>(c.p0),static_cast<const RECT*>(c.p1),reinterpret_cast<HWND>(c.obj2),nullptr);
-        presentsDone.fetch_add(1,std::memory_order_release);{std::lock_guard<std::mutex> l(doneMutex);}doneCv.notify_all();break;
+        if(glesGLThreadOn())glesGLThreadPost(presentDone,nullptr);else presentDone(nullptr);break;
     case 30:{POINT p{LONG(int32_t(a[6])),LONG(int32_t(a[7]))};   // UpdateSurface (tryDeferImpl): obj2 source, p1 destination
         d->UpdateSurface(static_cast<IDirect3DSurface9*>(c.obj2),static_cast<const RECT*>(c.p0),static_cast<IDirect3DSurface9*>(const_cast<void*>(c.p1)),a[8]?&p:nullptr);break;}
     case 32:d->GetRenderTargetData(static_cast<IDirect3DSurface9*>(c.obj2),static_cast<IDirect3DSurface9*>(const_cast<void*>(c.p1)));break;
@@ -286,7 +292,64 @@ void execDevice(const Cmd& c){
 }
 // OpInstancedDraw payload: the register numbers (uint16), then the per-instance data from a 16-byte boundary.
 inline size_t instanceDataOffset(uint32_t registerCount){return (size_t(registerCount)*2+15)&~size_t(15);}
+extern "C" void glesDrawIndexedMerged(void* device, const uint32_t* draws, size_t count);
+struct DrawBatch {
+    void* device = nullptr; std::vector<uint32_t> draws;
+    void flush() {
+        if (!device) return;
+        if (draws.size() == 5) static_cast<IDirect3DDevice9*>(device)->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, static_cast<INT>(draws[0]), draws[1], draws[2], draws[3], draws[4]);
+        else glesDrawIndexedMerged(device, draws.data(), draws.size() / 5);
+        draws.clear(); device = nullptr;
+    }
+};
+static DrawBatch drawBatch;
+// FO2_DRAW_PATTERNS=1 (test): what the game changes between two indexed draws (the device methods called, by number), so
+// draws that could share one GL call show up. Every 20,000 draws, the 20 commonest patterns.
+struct DrawPatterns {
+    std::string between; std::map<std::string, unsigned> counts; unsigned draws = 0; uint32_t lastStart = 0, lastCount = 0; int lastBase = 0; unsigned contiguous = 0;
+    void note(const Cmd& c) {
+        if (c.op != OpDevice) { between += "o" + std::to_string(c.op) + " "; return; }
+        if (c.method != 82) { between += std::to_string(c.method) + " "; return; }
+        const uint32_t start = c.a[5], count = c.a[6] * 3; const int base = int(c.a[2]);
+        if (between.empty() && start == lastStart + lastCount && base == lastBase) ++contiguous;
+        ++counts[between.empty() ? "(nothing)" : between]; between.clear();
+        lastStart = start; lastCount = count; lastBase = base;
+        if (++draws % 20000) return;
+        std::vector<std::pair<unsigned, std::string>> v; for (auto& kv : counts) v.emplace_back(kv.second, kv.first);
+        std::sort(v.rbegin(), v.rend());
+        std::printf("[DRAW PATTERNS] %u draws, %u with nothing between and contiguous indices; commonest changes between draws:\n", draws, contiguous);
+        for (size_t i = 0; i < v.size() && i < 20; ++i) std::printf("[DRAW PATTERNS] %6u  %s\n", v[i].first, v[i].second.substr(0, 160).c_str());
+        counts.clear(); draws = 0; contiguous = 0;
+    }
+};
 void exec(const Cmd& c){
+    { static const bool on = [] { const char* e = std::getenv("FO2_DRAW_PATTERNS"); return e && e[0] == '1'; }(); static DrawPatterns p; if (on) p.note(c); }
+    // Draw merging (d3d9_gles.cpp drawIndexedMerged; test, off: FO2_DRAW_MERGE=1; no gain on Panfrost, whose cost is per vertex): triangle-list indexed draws that follow each
+    // other with no other command between are held, then drawn together when anything else comes (up to 64 at once).
+    {
+        static const bool merge = [] { const char* e = std::getenv("FO2_DRAW_MERGE"); return e && e[0] == '1'; }();
+        if (merge) {
+            if (c.op == OpDevice && c.method == 82 && c.a[1] == D3DPT_TRIANGLELIST && c.a[6]) {
+                if (drawBatch.device && drawBatch.device != c.obj) drawBatch.flush();
+                drawBatch.device = c.obj;
+                drawBatch.draws.insert(drawBatch.draws.end(), {c.a[2], c.a[3], c.a[4], c.a[5], c.a[6]});
+                if (drawBatch.draws.size() >= 64 * 5) drawBatch.flush();
+                return;
+            }
+            drawBatch.flush();
+        }
+    }
+    // FO2_EXP_SAME_STATE=1/2 (test, wrong picture): skips indexed draws with no device call since the previous one (1),
+    // or every other indexed draw whatever happened between (2), to price a draw that changes nothing.
+    {
+        static const int exp = [] { const char* e = std::getenv("FO2_EXP_SAME_STATE"); return e ? std::atoi(e) : 0; }();
+        static bool changed = true; static unsigned n = 0;
+        if (exp && c.op == OpDevice && c.method == 82) {
+            const bool skip = exp == 1 ? !changed : (++n & 1);
+            changed = false;
+            if (skip) return;
+        } else if (exp) changed = true;
+    }
     switch(c.op){
     case OpDevice:execDevice(c);break;
     case OpAddRef:static_cast<IUnknown*>(c.obj)->AddRef();break;
@@ -351,6 +414,7 @@ void loop(){
     while(running.load(std::memory_order_acquire)){
         uint32_t t=tail.load(std::memory_order_relaxed);
         if(t==head.load(std::memory_order_acquire)){
+            glesGLThreadKick();   // nothing more to record for now: the GL thread runs what it has
             std::unique_lock<std::mutex> l(wakeMutex);sleeping.store(true,std::memory_order_seq_cst);
             if(t==head.load(std::memory_order_seq_cst)){
                 const auto t0=std::chrono::steady_clock::now();

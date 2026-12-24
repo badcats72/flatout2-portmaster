@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <cstring>
 #include <ctime>
+#include "gl_defer.h"   // the GL thread: every gl* name below goes through its wrappers
 
 namespace glsc {
 
@@ -242,41 +243,79 @@ struct DriverCpuTimer {
 
 }  // namespace glsc
 
+#undef glEnable
 #define glEnable(c) ::glsc::Enable(c)
+#undef glDisable
 #define glDisable(c) ::glsc::Disable(c)
+#undef glBlendFunc
 #define glBlendFunc(a, b) ::glsc::BlendFunc(a, b)
+#undef glBlendFuncSeparate
 #define glBlendFuncSeparate(a, b, c, d) ::glsc::BlendFuncSeparate(a, b, c, d)
+#undef glBlendEquation
 #define glBlendEquation(a) ::glsc::BlendEquation(a)
+#undef glBlendEquationSeparate
 #define glBlendEquationSeparate(a, b) ::glsc::BlendEquationSeparate(a, b)
+#undef glBlendColor
 #define glBlendColor(r, g, b, a) ::glsc::BlendColor(r, g, b, a)
+#undef glDepthFunc
 #define glDepthFunc(f) ::glsc::DepthFunc(f)
+#undef glDepthMask
 #define glDepthMask(m) ::glsc::DepthMask(m)
+#undef glDepthRangef
 #define glDepthRangef(n, f) ::glsc::DepthRangef(n, f)
+#undef glColorMask
 #define glColorMask(r, g, b, a) ::glsc::ColorMask(r, g, b, a)
+#undef glCullFace
 #define glCullFace(m) ::glsc::CullFace(m)
+#undef glFrontFace
 #define glFrontFace(m) ::glsc::FrontFace(m)
+#undef glPolygonOffset
 #define glPolygonOffset(f, u) ::glsc::PolygonOffset(f, u)
+#undef glViewport
 #define glViewport(x, y, w, h) ::glsc::Viewport(x, y, w, h)
+#undef glScissor
 #define glScissor(x, y, w, h) ::glsc::Scissor(x, y, w, h)
+#undef glStencilFuncSeparate
 #define glStencilFuncSeparate(f, a, b, c) ::glsc::StencilFuncSeparate(f, a, b, c)
+#undef glStencilOpSeparate
 #define glStencilOpSeparate(f, a, b, c) ::glsc::StencilOpSeparate(f, a, b, c)
+#undef glStencilMask
 #define glStencilMask(m) ::glsc::StencilMask(m)
+#undef glClearColor
 #define glClearColor(r, g, b, a) ::glsc::ClearColor(r, g, b, a)
+#undef glClearDepthf
 #define glClearDepthf(d) ::glsc::ClearDepthf(d)
+#undef glClearStencil
 #define glClearStencil(v) ::glsc::ClearStencil(v)
+#undef glActiveTexture
 #define glActiveTexture(u) ::glsc::ActiveTexture(u)
+#undef glBindTexture
 #define glBindTexture(t, x) ::glsc::BindTexture(t, x)
+#undef glDeleteTextures
 #define glDeleteTextures(n, t) ::glsc::DeleteTextures(n, t)
+#undef glBindBuffer
 #define glBindBuffer(t, b) ::glsc::BindBuffer(t, b)
+#undef glDeleteBuffers
 #define glDeleteBuffers(n, b) ::glsc::DeleteBuffers(n, b)
+#undef glBindFramebuffer
 #define glBindFramebuffer(t, f) ::glsc::BindFramebuffer(t, f)
+#undef glDeleteFramebuffers
 #define glDeleteFramebuffers(n, f) ::glsc::DeleteFramebuffers(n, f)
+#undef glBindRenderbuffer
 #define glBindRenderbuffer(t, r) ::glsc::BindRenderbuffer(t, r)
+#undef glDeleteRenderbuffers
 #define glDeleteRenderbuffers(n, r) ::glsc::DeleteRenderbuffers(n, r)
+#undef glUseProgram
 #define glUseProgram(p) ::glsc::UseProgram(p)
+#undef glDeleteProgram
 #define glDeleteProgram(p) ::glsc::DeleteProgram(p)
+#undef glEnableVertexAttribArray
 #define glEnableVertexAttribArray(i) ::glsc::EnableVertexAttribArray(i)
+#undef glDisableVertexAttribArray
 #define glDisableVertexAttribArray(i) ::glsc::DisableVertexAttribArray(i)
+#undef glVertexAttribPointer
 #define glVertexAttribPointer(i, s, t, n, st, p) ::glsc::VertexAttribPointer(i, s, t, n, st, p)
+#undef glVertexAttrib4f
 #define glVertexAttrib4f(i, x, y, z, w) ::glsc::VertexAttrib4f(i, x, y, z, w)
+#undef glPixelStorei
 #define glPixelStorei(p, v) ::glsc::PixelStorei(p, v)

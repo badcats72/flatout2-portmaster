@@ -40,8 +40,28 @@ extern "C" bool nfsParallelGuest();  // guest_runtime.cpp: guest threads run in 
 #include <map>
 #include <mutex>
 #include <set>
+#include <tuple>
 #include <string>
 #include <unordered_set>
+// Test report: framebuffer binds, clears and copies per frame (each target change is a separate GPU job on a tiler).
+static uint64_t g_mergedDraws = 0;   // draws drawn through drawIndexedMerged
+static uint64_t g_fboBinds = 0, g_fboChanges = 0, g_clears = 0, g_copies = 0;
+static GLuint g_lastFbo = ~0u;
+extern "C" uint32_t getD3D9PresentCount();
+static unsigned g_drawsSinceFbo = 0, g_clearsSinceFbo = 0;
+// FO2_FBO_TRACE=N: the framebuffer changes of frame N, with the draws and clears made in each target.
+static inline void countedBindFramebuffer(GLenum t, GLuint f) {
+    static const unsigned traceFrame = [] { const char* e = std::getenv("FO2_FBO_TRACE"); return e ? unsigned(std::atoi(e)) : 0u; }();
+    ++g_fboBinds;
+    if (f != g_lastFbo) {
+        if (traceFrame && getD3D9PresentCount() == traceFrame) std::printf("[FBO TRACE] fbo %u: %u draws, %u clears, then fbo %u\n", g_lastFbo, g_drawsSinceFbo, g_clearsSinceFbo, f);
+        ++g_fboChanges; g_lastFbo = f; g_drawsSinceFbo = 0; g_clearsSinceFbo = 0;
+    }
+    glBindFramebuffer(t, f);
+}
+#define glBindFramebuffer(t, f) countedBindFramebuffer(t, f)
+#define glClear(m) (++g_clears, ++g_clearsSinceFbo, gld_glClear(m))   // through the GL thread (gl_defer.h)
+#define glCopyTexSubImage2D(...) (++g_copies, gld_glCopyTexSubImage2D(__VA_ARGS__))
 
 
 // Global (not in any namespace): d3d9_gles_resources.h and the D3D9 bridge refer to it.
@@ -612,15 +632,32 @@ void perfThreadsReport(uint32_t frames, double wallMsPerFrame, double drawMsPerF
             const uint64_t r = glsc::requested(), i = glsc::issued();
             std::printf("[NFSU2 PERF] GL state calls %.0f/frame requested, %.0f/frame reached the driver\n",
                         double(r - lr) / frames, double(i - li) / frames);
+            if (gldefer::g_on.load()) {
+                static uint64_t lrec = 0, lby = 0, lsy = 0, lfull = 0, lsyn = 0;
+                std::string top;
+                std::vector<std::pair<uint64_t, const char*>> v;
+                for (auto& kv : gldefer::g_syncByName) v.emplace_back(kv.second, kv.first);
+                std::sort(v.rbegin(), v.rend());
+                for (size_t k = 0; k < v.size() && k < 4; ++k) { char b[96]; std::snprintf(b, sizeof b, " %s %.1f", v[k].second, v[k].first / double(frames)); top += b; }
+                gldefer::g_syncByName.clear();
+                std::printf("[FO2 GL THREAD] per frame: %.0f records, %.0f KB, %.1f waits for the GL thread (%.2f ms:%s), %.2f ms waiting for room in the ring\n",
+                            double(gldefer::g_recs - lrec) / frames, double(gldefer::g_bytes - lby) / 1024.0 / frames, double(gldefer::g_syncs - lsy) / frames,
+                            double(gldefer::g_syncNs - lsyn) / 1e6 / frames, top.c_str(), double(gldefer::g_fullNs - lfull) / 1e6 / frames);
+                lrec = gldefer::g_recs; lby = gldefer::g_bytes; lsy = gldefer::g_syncs; lfull = gldefer::g_fullNs; lsyn = gldefer::g_syncNs;
+            }
+            static uint64_t lf = 0, lfc = 0, lc = 0, lx = 0, lm = 0;
+            std::printf("[NFSU2 PERF] framebuffer binds %.1f/frame (%.1f changes), clears %.1f/frame, copies to textures %.1f/frame, draws merged %.1f/frame\n",
+                        double(g_fboBinds - lf) / frames, double(g_fboChanges - lfc) / frames, double(g_clears - lc) / frames, double(g_copies - lx) / frames, double(g_mergedDraws - lm) / frames);
+            lm = g_mergedDraws; lf = g_fboBinds; lfc = g_fboChanges; lc = g_clears; lx = g_copies;
             lr = r; li = i;
         }
         std::printf("[NFSU2 PERF] process CPU %.1f ms/frame; threads (ms/frame): %s; major faults %.2f/frame, minor %.0f/frame;"
                     " RSS %ld MB (huge pages %ld MB), swap %ld MB, MemAvailable %ld MB; textures GL %lld MB, CPU copies %lld MB, relocks %lld"
-                    " (readback failed %lld); cpu0 %ld MHz, %.1f C\n",
+                    " (readback failed %lld), buffers CPU copies VB %lld MB IB %lld MB, live VB %lld (dynamic %lld) IB %lld; cpu0 %ld MHz, %.1f C\n",
                     (proc - lastProc) / frames, top.c_str(), double(ru.ru_majflt - lastMaj) / frames,
                     double(ru.ru_minflt - lastMin) / frames, rssKb / 1024, hugeKb / 1024, swapKb / 1024, memAvailKb / 1024,
                     static_cast<long long>(d3d9_gles::g_texGLBytes.load() >> 20), static_cast<long long>(d3d9_gles::g_texShadowBytes.load() >> 20),
-                    static_cast<long long>(d3d9_gles::g_texRelocks.load()), static_cast<long long>(d3d9_gles::g_texReadbackFails.load()),
+                    static_cast<long long>(d3d9_gles::g_texRelocks.load()), static_cast<long long>(d3d9_gles::g_texReadbackFails.load()), static_cast<long long>(d3d9_gles::g_vbCpuBytes.load() >> 20), static_cast<long long>(d3d9_gles::g_ibCpuBytes.load() >> 20), static_cast<long long>(d3d9_gles::g_vbCount.load()), static_cast<long long>(d3d9_gles::g_dynVbCount.load()), static_cast<long long>(d3d9_gles::g_ibCount.load()),
                     curKhz / 1000, tempMilli / 1000.0);
     }
     {
@@ -1088,7 +1125,7 @@ static void scaleBlit(GLuint tex, float bw, float bh, int screenW, int screenH, 
 // the two contexts share textures. Any missing piece leaves the old path in place.
 namespace presenter {
 constexpr int kMaxSlots = 3;
-struct Slot { GLuint tex = 0, fbo = 0; bool busy = false; };
+struct Slot { GLuint tex = 0, fbo = 0; bool busy = false; void* readFence = nullptr; };   // readFence: the presenter's copy of it to the screen
 struct Item { int slot; GLuint tex; void* fence; float bw, bh; int sw, sh; uint32_t frame; };
 typedef void* (*PfnCur)(void);
 typedef unsigned (*PfnMakeCurrent)(void*, void*, void*, void*);
@@ -1096,6 +1133,7 @@ typedef const char* (*PfnQueryString)(void*, int);
 typedef void* (*PfnFenceSync)(GLenum, GLbitfield);
 typedef GLenum (*PfnClientWait)(void*, GLbitfield, uint64_t);
 typedef void (*PfnDeleteSync)(void*);
+typedef void (*PfnWaitSync)(void*, GLbitfield, uint64_t);
 
 struct State {
     bool tried = false, on = false;
@@ -1110,6 +1148,7 @@ struct State {
     PfnFenceSync fenceSync = nullptr;
     PfnClientWait clientWait = nullptr;
     PfnDeleteSync deleteSync = nullptr;
+    PfnWaitSync waitSync = nullptr;
     std::thread th;
     std::mutex m;
     std::condition_variable cvItem, cvFree;
@@ -1169,6 +1208,10 @@ static void threadMain() {
         }
         const auto t1 = clk::now();
         scaleBlit(it.tex, it.bw, it.bh, it.sw, it.sh, prog, texLoc, it.frame);
+        // A fence behind the copy to the screen: the render context waits for it (on the GPU) before it draws into this buffer
+        // again. Releasing the buffer on the CPU side alone let the next frame's clear and draws overtake the copy on the Mali
+        // (black or half-drawn frames: once the GL thread made the GPU the limit, often).
+        void* readFence = S.fenceSync(0x9117, 0);
         SDL_GL_SwapWindow(S.window);
         const auto t2 = clk::now();
         fo2_frames::onShown(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(t2.time_since_epoch()).count()));
@@ -1177,6 +1220,8 @@ static void threadMain() {
             // render thread clears a buffer whole when it takes it (Present), and on the Mali that clear could overtake
             // this context's pending copy of the same buffer to the screen: black frames in races.
             std::lock_guard<std::mutex> l(S.m);
+            if (S.slots[it.slot].readFence) S.deleteSync(S.slots[it.slot].readFence);
+            S.slots[it.slot].readFence = readFence;
             if (S.nSlots >= 3) {
                 if (S.heldSlot >= 0) S.slots[S.heldSlot].busy = false;
                 S.heldSlot = it.slot;
@@ -1221,6 +1266,7 @@ bool init(SDL_Window* window, SDL_GLContext ctx1, int swapEffect) {
     S.fenceSync = reinterpret_cast<PfnFenceSync>(lookup("glFenceSync"));
     S.clientWait = reinterpret_cast<PfnClientWait>(lookup("glClientWaitSync"));
     S.deleteSync = reinterpret_cast<PfnDeleteSync>(lookup("glDeleteSync"));
+    S.waitSync = reinterpret_cast<PfnWaitSync>(lookup("glWaitSync"));
     // Test mode for machines without EGL (the VM's SDL uses GLX): the render context sits on a hidden window.
     const bool hiddenMode = std::getenv("NFSU2_PRESENT_HIDDEN") != nullptr;
     if (!S.fenceSync || !S.clientWait || !S.deleteSync) return fail("no GL sync objects (needs OpenGL ES 3)");
@@ -1290,6 +1336,7 @@ void setSlots(const GLuint* tex, const GLuint* fbo, int n) {
 // Waits until the presenter has finished every frame handed to it.
 void drain() {
     if (!S.on) return;
+    gldefer::finish("presenter drain");   // the frames the GL thread has not handed over yet
     std::unique_lock<std::mutex> l(S.m);
     S.cvFree.wait_for(l, std::chrono::seconds(10), [] {
         if (!S.items.empty()) return false;
@@ -1300,6 +1347,7 @@ void drain() {
 
 void destroySlots() {
     for (int i = 0; i < kMaxSlots; ++i) {
+        if (void* f = S.slots[i].readFence) { GLD_CALLPTR(S.deleteSync, f); S.slots[i].readFence = nullptr; }
         if (S.slots[i].fbo) glDeleteFramebuffers(1, &S.slots[i].fbo);
         if (S.slots[i].tex) glDeleteTextures(1, &S.slots[i].tex);
         S.slots[i] = Slot();
@@ -1307,9 +1355,45 @@ void destroySlots() {
     S.cur = 0;
 }
 
+// Before the render context draws into a back buffer again: the presenter's copy of it to the screen must be done. A wait
+// on the GPU (glWaitSync): the render context's commands queue behind the copy, no thread waits.
+void waitSlotRead(int slot) {
+    void* f;
+    { std::lock_guard<std::mutex> l(S.m); f = S.slots[slot].readFence; S.slots[slot].readFence = nullptr; }
+    if (!f) return;
+    if (S.waitSync) S.waitSync(f, 0, ~0ull);   // GL_TIMEOUT_IGNORED
+    else S.clientWait(f, 1, 1000000000ull);
+    S.deleteSync(f);
+}
+
 // End of frame on the render thread: hand the finished buffer over and switch to the next free one.
 void submit(float bw, float bh, int sw, int sh, uint32_t frame) {
     using clk = std::chrono::steady_clock;
+    if (gldefer::recording()) {
+        // GL thread: the next buffer is chosen here at once (the render thread records the next frame into it); the GL thread
+        // fences and hands over this one, then waits until the next one is free before running anything drawn into it.
+        const int slot = S.cur, next = (S.cur + 1) % S.nSlots;
+        const GLuint tex = S.slots[slot].tex;
+        S.cur = next;
+        gldefer::post([=] {
+            void* fence = S.fenceSync(0x9117, 0);
+            glFlush();
+            if (!fence) glFinish();
+            { std::lock_guard<std::mutex> l(S.m); S.slots[slot].busy = true; S.items.push_back(Item{slot, tex, fence, bw, bh, sw, sh, frame}); }
+            S.cvItem.notify_one();
+            const auto t0 = clk::now();
+            {
+                std::unique_lock<std::mutex> l(S.m);
+                if (!S.cvFree.wait_for(l, std::chrono::seconds(5), [next] { return !S.slots[next].busy; })) {
+                    std::printf("[NFSU2 PRESENT] WARNING: the presenter did not release a buffer within 5 s\n");
+                    S.slots[next].busy = false;
+                }
+            }
+            waitSlotRead(next);
+            S.waitSlotNs += std::chrono::duration_cast<std::chrono::nanoseconds>(clk::now() - t0).count();
+        });
+        return;
+    }
     Slot& s = S.slots[S.cur];
     void* fence = S.fenceSync(0x9117, 0);
     glFlush();
@@ -1329,6 +1413,7 @@ void submit(float bw, float bh, int sw, int sh, uint32_t frame) {
             S.slots[S.cur].busy = false;
         }
     }
+    waitSlotRead(S.cur);
     S.waitSlotNs += std::chrono::duration_cast<std::chrono::nanoseconds>(clk::now() - t0).count();
 }
 
@@ -1348,14 +1433,72 @@ void shutdown() {
     S.ctx2 = nullptr;
     if (S.hidden) { SDL_DestroyWindow(S.hidden); S.hidden = nullptr; }
 }
+
+// ---- the GL thread (gl_defer.h) ----
+// Opened by the device before it creates its context: the context, the presenter's second context and every GL object
+// are then made on the "gl" thread, the only one that ever has the render context current. The render thread records
+// from the end of the device's creation. FO2_GL_THREAD=0 keeps every GL call on the render thread, as before.
+std::thread glThread;
+bool glThreadWanted() { const char* e = std::getenv("FO2_GL_THREAD"); return !(e && e[0] == '0'); }
+bool glThreadOpen() {
+    if (gldefer::g_on.load()) return false;
+    if (!glThreadWanted()) { std::printf("[FO2 GL THREAD] off (FO2_GL_THREAD=0)\n"); return false; }
+    if (!gldefer::g_ring) gldefer::g_ring = static_cast<uint8_t*>(std::aligned_alloc(64, gldefer::kRingBytes));
+    if (!gldefer::g_ring) { std::printf("[FO2 GL THREAD] not used: no memory for the ring\n"); return false; }
+    gldefer::g_stop.store(false);
+    gldefer::g_on.store(true);
+    glThread = std::thread([] {
+        pthread_setname_np(pthread_self(), "gl");
+        gldefer::loop();
+    });
+    gldefer::tl_rec = true;   // call() below needs it on: the closures it sends run on the GL thread
+    return true;
+}
+// The GL state the recording side tracks (on the GL thread, at the end of the device's creation).
+void glThreadSnapshot() {
+    GLint v = 0;
+    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &v); gldefer::g_client.arrayBuffer = static_cast<GLuint>(v);
+    glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &v); gldefer::g_client.elementBuffer = static_cast<GLuint>(v);
+    glGetIntegerv(GL_UNPACK_ALIGNMENT, &v); gldefer::g_client.unpackAlign = v;
+    for (auto& a : gldefer::g_client.a) a = gldefer::Attrib{};
+}
+void glThreadRecord() {
+    std::printf("[FO2 GL THREAD] on: the GL context lives on its own thread, the render thread records (FO2_GL_THREAD=0 turns it off)%s\n",
+                S.on ? "" : "; no presenter thread: swaps run on the GL thread");
+}
+// End (render thread, the device's GL objects already gone): the GL thread stops.
+void glThreadClose() {
+    gldefer::finish("close");
+    gldefer::tl_rec = false;
+    gldefer::g_on.store(false);
+    gldefer::g_stop.store(true);
+    gldefer::wake();
+    if (glThread.joinable()) glThread.join();
+}
 }  // namespace presenter
 #endif
+// The bridge's render thread (d3d9_render_thread.inc): whether it records, and a function to run on the GL thread in order
+// with what it recorded (the end of a frame); a kick when it goes idle, so the GL thread does not wait for more.
+extern "C" bool glesGLThreadOn() { return gldefer::tl_rec; }
+extern "C" void glesGLThreadPost(void (*fn)(void*), void* arg) { gldefer::post([fn, arg] { fn(arg); }); }
+extern "C" void glesGLThreadKick() { if (gldefer::tl_rec) gldefer::wake(); }
 
 IDirect3DDevice9GLES::IDirect3DDevice9GLES(IDirect3D9GLES* parentD3D, SDL_Window* window, const D3DPRESENT_PARAMETERS& params)
     : m_parentD3D(parentD3D), m_sdlWindow(window), m_presentParams(params) {
     if (m_parentD3D) m_parentD3D->AddRef();
     glesCurrentDevice() = this;
+#ifndef __ANDROID__
+    // The GL thread (gl_defer.h) is started before the context exists: the context is created on it and used there alone.
+    if (presenter::glThreadOpen()) {
+        gldefer::call("device init", [&] { initGL(params); presenter::glThreadSnapshot(); });
+        presenter::glThreadRecord();
+        return;
+    }
+#endif
+    initGL(params);
+}
 
+void IDirect3DDevice9GLES::initGL(const D3DPRESENT_PARAMETERS& params) {
 #ifdef __ANDROID__
     ANativeWindow* aWindow = g_hostWindow ? reinterpret_cast<ANativeWindow*>(g_hostWindow) : nullptr;
     if (aWindow) {
@@ -1578,6 +1721,17 @@ void IDirect3DDevice9GLES::resetStateDefaults() {
 }
 
 IDirect3DDevice9GLES::~IDirect3DDevice9GLES() {
+#ifndef __ANDROID__
+    if (gldefer::tl_rec) {   // the GL objects and the context go on the GL thread, which then ends
+        gldefer::call("device end", [&] { teardownGL(); });
+        presenter::glThreadClose();
+    } else
+#endif
+    teardownGL();
+    if (m_parentD3D) m_parentD3D->Release();
+}
+
+void IDirect3DDevice9GLES::teardownGL() {
     if (m_fbo) glDeleteFramebuffers(1, &m_fbo);
     for (auto& e : m_fboCache) glDeleteFramebuffers(1, &e.second);
     if (m_dummy2D) glDeleteTextures(1, &m_dummy2D);
@@ -1603,7 +1757,6 @@ IDirect3DDevice9GLES::~IDirect3DDevice9GLES() {
     presenter::shutdown();
     if (m_glContext && m_sdlWindow) SDL_GL_DeleteContext(m_glContext);
 #endif
-    if (m_parentD3D) m_parentD3D->Release();
 }
 
 void IDirect3DDevice9GLES::noteUnimplemented(const char* what) {
@@ -2322,7 +2475,7 @@ STDMETHODIMP IDirect3DDevice9GLES::Present(const RECT* pSourceRect, const RECT* 
         if (tilerHints() && !m_keepFbo && invalidateFramebufferFn()) {
             glBindFramebuffer(GL_FRAMEBUFFER, m_bbFbo);
             static const GLenum ds[2] = {GL_DEPTH_ATTACHMENT, GL_STENCIL_ATTACHMENT};
-            invalidateFramebufferFn()(GL_FRAMEBUFFER, 2, ds);
+            GLD_CALLPTR(invalidateFramebufferFn(), GL_FRAMEBUFFER, 2, ds);
         }
         presenter::submit(static_cast<float>(m_defaultBackBuffer->getWidth()), static_cast<float>(m_defaultBackBuffer->getHeight()), m_screenW, m_screenH, frame);
         if (!m_keepFbo) {
@@ -2349,6 +2502,8 @@ STDMETHODIMP IDirect3DDevice9GLES::Present(const RECT* pSourceRect, const RECT* 
         return D3D_OK;
     }
 #endif
+    // Without the presenter thread the window is the render context's: with the GL thread, scaled and swapped there.
+    auto present = [&] {
     if (m_bbFbo) presentBackBuffer();
     {
         glsc::DriverCpuTimer timer;
@@ -2372,6 +2527,8 @@ STDMETHODIMP IDirect3DDevice9GLES::Present(const RECT* pSourceRect, const RECT* 
         if (probeGpu) { gpuFinishProbe().swapMs += std::chrono::duration<double, std::milli>(swapped - t0).count(); ++gpuFinishProbe().frames; }
         nfsWaitAdd(3, std::chrono::duration_cast<std::chrono::nanoseconds>(swapped - t0).count());
     }
+    };
+    if (gldefer::recording()) gldefer::call("present without the presenter", present); else present();
     return D3D_OK;
 }
 
@@ -2668,16 +2825,24 @@ STDMETHODIMP IDirect3DDevice9GLES::StretchRect(IDirect3DSurface9* pSourceSurface
             if (!srcBack) glFramebufferTexture2D(kRead, GL_COLOR_ATTACHMENT0, s->getTarget(), s->getGLTexture(), static_cast<GLint>(s->getLevel()));
             glBindFramebuffer(kDraw, dstBack ? m_bbFbo : drawFbo);
             if (!dstBack) glFramebufferTexture2D(kDraw, GL_COLOR_ATTACHMENT0, d->getTarget(), d->getGLTexture(), static_cast<GLint>(d->getLevel()));
-            const bool ok = glCheckFramebufferStatus(kRead) == GL_FRAMEBUFFER_COMPLETE && glCheckFramebufferStatus(kDraw) == GL_FRAMEBUFFER_COMPLETE;
+            // With the GL thread each check would wait for it: a pair of attachments found complete once is not asked again.
+            static std::set<std::tuple<GLuint, UINT, GLuint, UINT, bool, bool>> complete;
+            const auto pairKey = std::make_tuple(srcBack ? 0u : s->getGLTexture(), s->getLevel(), dstBack ? 0u : d->getGLTexture(), d->getLevel(), srcBack, dstBack);
+            bool ok = gldefer::recording() && complete.count(pairKey);
+            if (!ok) {
+                ok = glCheckFramebufferStatus(kRead) == GL_FRAMEBUFFER_COMPLETE && glCheckFramebufferStatus(kDraw) == GL_FRAMEBUFFER_COMPLETE;
+                if (ok && complete.size() < 4096) complete.insert(pairKey);
+            }
             if (ok) {
                 const GLint sH = static_cast<GLint>(s->getHeight()), dH = static_cast<GLint>(d->getHeight());
                 const GLint sy0 = srcBack ? sH - sr.top : sr.top, sy1 = srcBack ? sH - sr.bottom : sr.bottom;
                 const GLint dy0 = dstBack ? dH - dr.top : dr.top, dy1 = dstBack ? dH - dr.bottom : dr.bottom;
-                const GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
+                const int8_t known = glsc::S().caps[glsc::capIndex(GL_SCISSOR_TEST)];
+                const GLboolean scissor = known >= 0 ? GLboolean(known) : glIsEnabled(GL_SCISSOR_TEST);
                 if (scissor) glDisable(GL_SCISSOR_TEST);
                 const bool scaled = sw != dw || sh != dh;
-                blit(sr.left, sy0, sr.right, sy1, dr.left, dy0, dr.right, dy1, GL_COLOR_BUFFER_BIT,
-                     scaled && Filter == D3DTEXF_LINEAR ? GL_LINEAR : GL_NEAREST);
+                const GLenum filter = scaled && Filter == D3DTEXF_LINEAR ? GL_LINEAR : GL_NEAREST;
+                GLD_CALLPTR(blit, sr.left, sy0, sr.right, sy1, dr.left, dy0, dr.right, dy1, GL_COLOR_BUFFER_BIT, filter);
                 if (scissor) glEnable(GL_SCISSOR_TEST);
             }
             if (!srcBack) glFramebufferTexture2D(kRead, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
@@ -2687,7 +2852,7 @@ STDMETHODIMP IDirect3DDevice9GLES::StretchRect(IDirect3DSurface9* pSourceSurface
             static int logged = 0;
             if (logged++ < 4) std::printf("[FO2] StretchRect on the GPU: %dx%d%s -> %dx%d%s filter %d: %s\n", sw, sh, srcBack ? " (back buffer)" : "",
                                           dw, dh, dstBack ? " (back buffer)" : "", int(Filter), ok ? "ok" : "incomplete, CPU path");
-            if (ok && glGetError() == GL_NO_ERROR) return D3D_OK;
+            if (ok && (gldefer::recording() || glGetError() == GL_NO_ERROR)) return D3D_OK;
         }
     }
     std::vector<uint8_t> src, dst;
@@ -2961,20 +3126,31 @@ void IDirect3DDevice9GLES::applyViewportAndScissor() {
     }
 }
 
-// FO2_SHADOW_EVERY=N (default 1): the cars' shadow pass (a 256x256 target drawn through a 1,1 254x254 viewport, 40 draws at
-// the start of a race frame) runs one frame in N; the other frames keep the previous texture.
-static int shadowEvery() {
-    static const int every = [] { const char* e = std::getenv("FO2_SHADOW_EVERY"); return e ? std::max(1, std::atoi(e)) : 1; }();
-    return every;
+// The cars' shadows: each car has a 256x256 texture, cleared then drawn (5 draws) through a 1,1 254x254 viewport, 8
+// targets a race frame. The "Car shadows" option (guest_runtime.cpp, fo2ShadowMode): every frame (0), every other frame
+// (1: the cars take turns, half of them a frame, the others keep last frame's texture) or off (2: each texture is cleared
+// once, to no shadow, then left alone). On ROCKNIX (Panfrost) the 8 passes cost about 4 ms of a City frame's rendering.
+extern "C" int fo2ShadowMode();
+static std::unordered_map<const void*, unsigned> g_shadowTargets;   // target -> its turn
+static std::unordered_set<const void*> g_shadowBlank;              // off: textures already cleared
+static bool shadowPassSkipped(const void* target, bool clear) {
+    const auto it = g_shadowTargets.find(target);
+    if (it == g_shadowTargets.end()) return false;
+    static int lastMode = -1;
+    const int mode = fo2ShadowMode();
+    if (mode != lastMode) { g_shadowBlank.clear(); lastMode = mode; }
+    if (mode == 1) return ((getD3D9PresentCount() + it->second) & 1u) != 0;
+    if (mode != 2) return false;
+    if (clear && g_shadowBlank.insert(target).second) return false;
+    return true;
 }
-static bool shadowFrameSkipped() { return shadowEvery() > 1 && getD3D9PresentCount() % shadowEvery() != 0; }
-static const void* g_shadowTarget = nullptr;
 
 STDMETHODIMP IDirect3DDevice9GLES::Clear(DWORD Count, const D3DRECT* pRects, DWORD Flags, D3DCOLOR Color, float Z, DWORD Stencil) {
     if (traceFrame() >= 0 && static_cast<int>(getD3D9PresentCount()) == traceFrame())
         std::printf("[TRACE] Clear flags=%lu rects=%lu rt=%s %ux%u vp=%lu,%lu %lux%lu scissor=%lu\n", (unsigned long)Flags, (unsigned long)Count, m_currentRenderTarget == m_defaultBackBuffer ? "bb" : "tex", m_rtWidth, m_rtHeight,
                     (unsigned long)m_viewport.X, (unsigned long)m_viewport.Y, (unsigned long)m_viewport.Width, (unsigned long)m_viewport.Height, (unsigned long)m_rs[D3DRS_SCISSORTESTENABLE]);
-    if (g_shadowTarget && g_shadowTarget == m_currentRenderTarget && shadowFrameSkipped()) return D3D_OK;
+    if (m_rtWidth == 256 && m_rtHeight == 256 && m_currentRenderTarget != m_defaultBackBuffer &&
+        shadowPassSkipped(m_currentRenderTarget, true)) return D3D_OK;
     // Off-screen targets whose last draw could not be drawn at all (the bloom chain's blur passes, 5 clears a frame):
     // nothing readable ends up in them, so clearing them only costs render passes. FO2_DEAD_TARGETS=0: cleared as before.
     {
@@ -3751,7 +3927,18 @@ void IDirect3DDevice9GLES::applyTextures(const ShaderVariant* psVariant, bool ff
 }
 
 bool IDirect3DDevice9GLES::prepareDraw(const void* upData, UINT upStride, INT baseVertex, uint32_t instanceLayout, bool* instancingUnavailable) {
+    ++g_drawsSinceFbo;
     if (m_fboDirty) bindRenderTarget();
+    {
+        // FO2_FBO_TRACE: the size of each target (its first draw); FO2_EXP_SKIP_RT=WxH (test): no draws into targets of that size.
+        static const unsigned traceFrame = [] { const char* e = std::getenv("FO2_FBO_TRACE"); return e ? unsigned(std::atoi(e)) : 0u; }();
+        static const std::pair<UINT, UINT> skip = [] { const char* e = std::getenv("FO2_EXP_SKIP_RT"); unsigned w = 0, h = 0; if (e) std::sscanf(e, "%ux%u", &w, &h); return std::make_pair(UINT(w), UINT(h)); }();
+        if (m_currentRenderTarget) {
+            if (traceFrame && g_drawsSinceFbo == 1 && getD3D9PresentCount() == traceFrame)
+                std::printf("[FBO TRACE]   target %ux%u\n", m_currentRenderTarget->getWidth(), m_currentRenderTarget->getHeight());
+            if (skip.first && m_currentRenderTarget->getWidth() == skip.first && m_currentRenderTarget->getHeight() == skip.second) return false;
+        }
+    }
     const std::vector<D3DVERTEXELEMENT9>& elems = currentElements();
 
     bool hasPositionT = false;
@@ -4447,10 +4634,10 @@ static void drawStats(IDirect3DDevice9GLES* d, const float* c, const D3DVERTEXEL
 STDMETHODIMP IDirect3DDevice9GLES::DrawIndexedPrimitive(D3DPRIMITIVETYPE PrimitiveType, INT BaseVertexIndex, UINT MinVertexIndex, UINT NumVertices, UINT StartIndex, UINT PrimitiveCount) {
     if (!m_boundIB) return D3DERR_INVALIDCALL;
     if (!PrimitiveCount) return D3D_OK;
-    if (shadowEvery() > 1 && m_currentRenderTarget != m_defaultBackBuffer && m_rtWidth == 256 && m_rtHeight == 256 &&
+    if (m_currentRenderTarget != m_defaultBackBuffer && m_rtWidth == 256 && m_rtHeight == 256 &&
         m_viewport.X == 1 && m_viewport.Y == 1 && m_viewport.Width == 254 && m_viewport.Height == 254) {
-        g_shadowTarget = m_currentRenderTarget;
-        if (shadowFrameSkipped()) return D3D_OK;
+        g_shadowTargets.emplace(m_currentRenderTarget, unsigned(g_shadowTargets.size()));
+        if (shadowPassSkipped(m_currentRenderTarget, false)) return D3D_OK;
     }
     static const bool s_drawStats = std::getenv("NFSU2_DRAW_STATS") != nullptr;
     if (s_drawStats && m_boundVS && m_boundDecl) {
@@ -4499,11 +4686,115 @@ STDMETHODIMP IDirect3DDevice9GLES::DrawIndexedPrimitive(D3DPRIMITIVETYPE Primiti
     const GLsizei indices = primitiveCountToVertexCount(PrimitiveType, PrimitiveCount);
     const GLenum indexType = i16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT;
     const void* firstIndex = reinterpret_cast<const void*>(static_cast<uintptr_t>(StartIndex * (i16 ? 2 : 4)));
-    if (useBase && drawPath >= 2 && NumVertices) drawRangeBase(mode, MinVertexIndex, MinVertexIndex + NumVertices - 1, indices, indexType, firstIndex, BaseVertexIndex);
-    else if (useBase) drawBase(mode, indices, indexType, firstIndex, BaseVertexIndex);
+    if (useBase && drawPath >= 2 && NumVertices) { const GLuint lastV = MinVertexIndex + NumVertices - 1; GLD_CALLPTR(drawRangeBase, mode, MinVertexIndex, lastV, indices, indexType, firstIndex, BaseVertexIndex); }
+    else if (useBase) GLD_CALLPTR(drawBase, mode, indices, indexType, firstIndex, BaseVertexIndex);
     else glDrawElements(mode, indices, indexType, firstIndex); }
     checkGLError("DrawIndexedPrimitive", __LINE__);
     return D3D_OK;
+}
+
+
+// Draw merging (test, off by default: FO2_DRAW_MERGE=1; measured on ROCKNIX: no gain, Bifrost shades every vertex of a
+// draw's index range and the driver's cost follows the vertices, not the calls): a run of triangle-list DrawIndexedPrimitive calls with no device call between
+// them (the same shader, textures, constants and buffers; d3d9_render_thread.inc collects them) becomes one GL draw. Their
+// indices, each draw's base vertex added, are copied into a stream buffer. A quarter of a City frame's draws are such runs,
+// and on Panfrost each GL draw costs about 26 us of driver time even when nothing changed. A run is split where the
+// widescreen placement (decideWide) differs, so no HUD element moves.
+void IDirect3DDevice9GLES::drawIndexedMerged(const uint32_t* d, size_t n) {
+    if (!m_boundIB || !n) return;
+    auto single = [&](size_t k) { const uint32_t* e = d + k * 5; DrawIndexedPrimitive(D3DPT_TRIANGLELIST, static_cast<INT>(e[0]), e[1], e[2], e[3], e[4]); };
+    static const bool s_drawStats = std::getenv("NFSU2_DRAW_STATS") != nullptr;
+    const bool shadowPass = m_currentRenderTarget != m_defaultBackBuffer && m_rtWidth == 256 && m_rtHeight == 256 &&
+                            m_viewport.X == 1 && m_viewport.Y == 1 && m_viewport.Width == 254 && m_viewport.Height == 254;
+    if (n == 1 || s_drawStats || shadowPass || expNoDraw() || (traceFrame() >= 0 && static_cast<int>(getD3D9PresentCount()) == traceFrame())) {
+        for (size_t k = 0; k < n; ++k) single(k);
+        return;
+    }
+    const bool i16 = m_boundIB->getFormat() == D3DFMT_INDEX16;
+    const UINT isz = i16 ? 2 : 4;
+    const uint8_t* src = m_boundIB->getData();
+    const UINT len = m_boundIB->getLength();
+    size_t i = 0;
+    while (i < n) {
+        const uint32_t* e = d + i * 5;
+        decideWide(nullptr, 0, static_cast<INT>(e[0]) + static_cast<INT>(e[1]), e[2]);
+        float wide[4];
+        std::memcpy(wide, m_wideDraw, sizeof wide);
+        size_t j = i + 1;
+        // Bifrost shades every vertex between a draw's lowest and highest index: a run grows only while its vertices stay
+        // close (the span of the whole run at most 1.25 times the sum of its draws' own spans, D3D9 min vertex and count).
+        int64_t runLo = int64_t(static_cast<int32_t>(e[0])) + e[1], runHi = runLo + e[2], spans = e[2];
+        for (; j < n; ++j) {
+            const uint32_t* f = d + j * 5;
+            const int64_t fLo = int64_t(static_cast<int32_t>(f[0])) + f[1], fHi = fLo + f[2];
+            const int64_t lo2 = std::min(runLo, fLo), hi2 = std::max(runHi, fHi);
+            if ((hi2 - lo2) * 4 > (spans + f[2]) * 5) break;
+            decideWide(nullptr, 0, static_cast<INT>(f[0]) + static_cast<INT>(f[1]), f[2]);
+            if (std::memcmp(wide, m_wideDraw, sizeof wide) != 0) break;
+            runLo = lo2; runHi = hi2; spans += f[2];
+        }
+        std::memcpy(m_wideDraw, wide, sizeof wide);
+        const size_t first = i;
+        i = j;
+        if (j - first == 1) { single(first); continue; }
+        int64_t lo = INT64_MAX, hi = -1;
+        size_t total = 0;
+        bool ok = true;
+        for (size_t k = first; k < j && ok; ++k) {
+            const uint32_t* f = d + k * 5;
+            const uint64_t end = (uint64_t(f[3]) + uint64_t(f[4]) * 3) * isz;
+            if (end > len) { ok = false; break; }
+            const int64_t base = static_cast<int32_t>(f[0]);
+            for (uint32_t t = 0, cnt = f[4] * 3; t < cnt; ++t) {
+                const int64_t v = base + (i16 ? reinterpret_cast<const uint16_t*>(src)[f[3] + t] : reinterpret_cast<const uint32_t*>(src)[f[3] + t]);
+                lo = std::min(lo, v); hi = std::max(hi, v);
+            }
+            total += size_t(f[4]) * 3;
+        }
+        if (!ok || lo < 0 || hi < lo || hi > 0x7FFFFFFF) { for (size_t k = first; k < j; ++k) single(k); continue; }
+        const bool out16 = hi <= 0xFFFF;
+        m_mergeIndices.resize(total * (out16 ? 2 : 4));
+        size_t w = 0;
+        for (size_t k = first; k < j; ++k) {
+            const uint32_t* f = d + k * 5;
+            const int64_t base = static_cast<int32_t>(f[0]);
+            for (uint32_t t = 0, cnt = f[4] * 3; t < cnt; ++t, ++w) {
+                const uint32_t v = static_cast<uint32_t>(base + (i16 ? reinterpret_cast<const uint16_t*>(src)[f[3] + t] : reinterpret_cast<const uint32_t*>(src)[f[3] + t]));
+                if (out16) reinterpret_cast<uint16_t*>(m_mergeIndices.data())[w] = static_cast<uint16_t>(v);
+                else reinterpret_cast<uint32_t*>(m_mergeIndices.data())[w] = v;
+            }
+        }
+        if (!prepareDraw(nullptr, 0, 0)) continue;
+        m_noteBaseVertex = INT_MIN;
+        noteBufferReads(static_cast<UINT>(lo), static_cast<UINT>(hi - lo + 1), 0, 0);
+        const size_t bytes = m_mergeIndices.size();
+        constexpr size_t kStream = 1u << 20;
+        if (!m_mergeIBO) glGenBuffers(1, &m_mergeIBO);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m_mergeIBO);
+        size_t offset = (m_mergeIBOUsed + 3) & ~size_t(3);
+        if (m_mergeIBOUsed == 0 || offset + bytes > std::max(kStream, bytes)) {
+            glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(std::max(kStream, bytes)), nullptr, GL_STREAM_DRAW);
+            offset = 0;
+        }
+        const GlesBufferMapping& gl = glesBufferMapping();
+        void* dst = gl.map ? gl.map(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLintptr>(offset), static_cast<GLsizeiptr>(bytes), glesWriteMapFlags()) : nullptr;
+        if (dst) { std::memcpy(dst, m_mergeIndices.data(), bytes); gl.unmap(GL_ELEMENT_ARRAY_BUFFER); }
+        else glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLintptr>(offset), static_cast<GLsizeiptr>(bytes), m_mergeIndices.data());
+        m_mergeIBOUsed = offset + bytes;
+        // With the vertex range given, Panfrost need not read the indices back from the buffer to find it (a slow read of
+        // write-combined memory, every time, since this buffer is always new).
+        using DrawRangeFn = void (*)(GLenum, GLuint, GLuint, GLsizei, GLenum, const void*);
+        static const DrawRangeFn drawRange = reinterpret_cast<DrawRangeFn>(SDL_GL_GetProcAddress("glDrawRangeElements"));
+        { DrawTimer timer;
+          const GLuint rlo = static_cast<GLuint>(lo), rhi = static_cast<GLuint>(hi); const GLsizei rn = static_cast<GLsizei>(total); const GLenum rt = out16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT; const void* roff = reinterpret_cast<const void*>(offset);
+          if (drawRange) GLD_CALLPTR(drawRange, GL_TRIANGLES, rlo, rhi, rn, rt, roff);
+          else glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(total), out16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT, reinterpret_cast<const void*>(offset)); }
+        g_mergedDraws += j - first;
+        checkGLError("drawIndexedMerged", __LINE__);
+    }
+}
+extern "C" void glesDrawIndexedMerged(void* device, const uint32_t* draws, size_t count) {
+    static_cast<IDirect3DDevice9GLES*>(static_cast<IDirect3DDevice9*>(device))->drawIndexedMerged(draws, count);
 }
 
 // GLES 3 entry points for instancing (the Mali-G31 driver gives an ES 3.2 context; Mesa too), loaded on first use.
@@ -4560,17 +4851,18 @@ bool IDirect3DDevice9GLES::drawIndexedInstanced(D3DPRIMITIVETYPE type, INT baseV
     glBindBuffer(GL_ARRAY_BUFFER, m_instancing.instanceNumbers);
     glEnableVertexAttribArray(instanceNumberLocation);
     glVertexAttribPointer(instanceNumberLocation, 1, GL_FLOAT, GL_FALSE, 0, nullptr);
-    m_instancing.vertexAttribDivisor(instanceNumberLocation, 1);
+    GLD_CALLPTR(m_instancing.vertexAttribDivisor, instanceNumberLocation, 1u);
     const bool i16 = m_boundIB->getFormat() == D3DFMT_INDEX16;
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m_boundIB->getIBO());
     for (uint32_t done = 0; done < instances; done += perDraw) {   // as many per draw as the shader's nfs_inst array holds
         const uint32_t n = std::min(perDraw, instances - done);
         glUniform4fv(lp->instanceRegistersLoc, static_cast<GLsizei>(n * count), data + size_t(done) * count * 4);
         DrawTimer timer;
-        m_instancing.drawElementsInstanced(convertPrimitiveType(type), primitiveCountToVertexCount(type, primitives), i16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT,
-                                           reinterpret_cast<const void*>(static_cast<uintptr_t>(startIndex * (i16 ? 2 : 4))), static_cast<GLsizei>(n));
+        const GLenum imode = convertPrimitiveType(type); const GLsizei icount = primitiveCountToVertexCount(type, primitives); const GLenum itype = i16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT;
+        const void* ioff = reinterpret_cast<const void*>(static_cast<uintptr_t>(startIndex * (i16 ? 2 : 4))); const GLsizei inst = static_cast<GLsizei>(n);
+        GLD_CALLPTR(m_instancing.drawElementsInstanced, imode, icount, itype, ioff, inst);
     }
-    m_instancing.vertexAttribDivisor(instanceNumberLocation, 0);
+    GLD_CALLPTR(m_instancing.vertexAttribDivisor, instanceNumberLocation, 0u);
     glDisableVertexAttribArray(instanceNumberLocation);
     m_attribEnabled[instanceNumberLocation] = false;
     checkGLError("drawIndexedInstanced", __LINE__);

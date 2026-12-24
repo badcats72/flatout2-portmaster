@@ -40,6 +40,8 @@
 #include <sys/stat.h>
 #include <cerrno>
 #include <deque>
+#include <sys/mman.h>
+#include <sys/statvfs.h>
 #ifdef __ANDROID__
 #include <aaudio/AAudio.h>
 #elif defined(NFS_SDL_AUDIO)
@@ -538,6 +540,7 @@ extern "C" int nfs_fx_cap_depth;
 extern "C" void nfs_fx_capture(uint32_t token,const uint32_t* args,uint32_t count,int deferred);
 void guestFrameLog();void guestFramePresented();   // guest_kernel.inc
 extern "C" void fo2Autosteer();   // FO2_AUTOSTEER (tests), below (C name: this is inside a namespace)
+extern "C" void fo2MusicFilesFree(uint32_t address,uint32_t capacity);   // the music on files, below (C name: namespaces)
 extern "C" void fo2FxStatsFrame();   // FO2_FX_STATS (diagnostics), below
 void d3dDispatch(){uint32_t args[32];std::memcpy(args,ptr(g_esp+4,48),48);uint32_t count=0;uint32_t token=d3dToken;
     // Every Present lands here (d3dDispatchFromCallVa too): the game clock's frame boundary (guest_kernel.inc).
@@ -1615,6 +1618,8 @@ std::string connectGuestRuntime(const char* executable) {
         testGuestHeaps(*memory);
         NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Guest heaps passed ownership, realloc preservation, zero tail, in-place failure and reuse checks");
         heaps=std::make_unique<GuestHeaps>(*memory);
+        heaps->onFree=fo2MusicFilesFree;   // guest_heap.h: a freed music buffer is plain memory again
+        { const char* e=std::getenv("FO2_HEAP_STATS"); if(e&&e[0]=='2') heaps->callerOf=[]{return g_cur_func;}; }
 #if defined(__ANDROID__) || defined(NFS_D3D9_BACKEND)
         configureD3D9Bridge(memory->base(),allocate,freeD3DGuest);
 #endif
@@ -1743,7 +1748,152 @@ extern "C" int nfsGuestDriving(){return inputDrivingMode.load()?1:0;}
 // the track), with the throttle (A) held, and presses reset (Y) after 3 s nearly stopped. The stick's X axis, A and Y
 // reach the game through padItemValue (guest_input.inc). FO2_AUTOSTEER_GAIN (default 1.6, negative flips the side):
 // stick per radian. [FO2 AUTOSTEER] lines every 300 frames.
+// ---- The music on files (consoles with 1.2 GB of memory or less; FO2_MUSIC_FILES=1 forces it, 0 turns it off) ----
+// FlatOut 2 loads its whole soundtrack at startup: 36 Ogg files, about 315 MB of the guest heap, kept for the session
+// (they come compressed out of data.bfs). On a 1 GB console that alone pushed the game into the zram swap (Ogg does not
+// compress: little gained there), and its game thread then waited on page faults (RG351P races at 11-20 FPS). Once a
+// track's buffer is loaded and has not changed for a while, a copy goes to a file (gamedata/musiccache, written once:
+// later runs find it), and the buffer's pages are replaced by a private mapping of that file: the kernel reads them
+// back from the card when the music plays and drops them under memory pressure, with no swap. Buffers of 1 MB and more
+// start on a page (guest_heap.h), so the whole of them but their last partial page is mapped.
+namespace musicFiles {
+struct Track { uint32_t address=0,capacity=0; uint64_t tail=0; int seen=0; std::string path; std::atomic<int> state{0}; bool mapped=false; };
+// state: 0 watched, 1 queued for writing, 2 file ready, 3 failed
+std::mutex mutex; std::condition_variable wake; std::deque<Track*> queue; bool workerOn=false;
+std::vector<std::unique_ptr<Track>> tracks;
+uint64_t mappedBytes=0;
+bool enabled(){
+    static const bool on=[]{
+        const char* e=std::getenv("FO2_MUSIC_FILES");
+        if(e&&e[0])return e[0]=='1';
+        const long pages=sysconf(_SC_PHYS_PAGES),size=sysconf(_SC_PAGE_SIZE);
+        return pages>0&&size>0&&uint64_t(pages)*uint64_t(size)<=(1200ull<<20);
+    }();
+    return on;
+}
+uint64_t fnv(const uint8_t* p,size_t n,uint64_t h=1469598103934665603ull){for(size_t i=0;i<n;++i){h^=p[i];h*=1099511628211ull;}return h;}
+uint32_t mappedLength(const Track& t){return t.capacity&~4095u;}
+// Worker: the file (named by the track's size and content), written unless a run before left it there.
+void work(){
+    pthread_setname_np(pthread_self(),"music-files");
+    const std::string dir=hostGameRoot+"/musiccache";
+    for(;;){
+        Track* t;
+        {std::unique_lock<std::mutex> l(mutex);wake.wait(l,[]{return !queue.empty();});t=queue.front();queue.pop_front();}
+        const uint32_t len=mappedLength(*t);
+        const uint8_t* p=static_cast<const uint8_t*>(memory->address(t->address,len));
+        char name[64];std::snprintf(name,sizeof name,"/%08x-%016llx.ogg",len,(unsigned long long)(fnv(p,65536)^(fnv(p+len-65536,65536)*31)));
+        const std::string path=dir+name;
+        bool ok=false;
+        struct stat st{};
+        if(::stat(path.c_str(),&st)==0&&uint64_t(st.st_size)==len){   // there already: the same bytes?
+            const int fd=::open(path.c_str(),O_RDONLY|O_CLOEXEC);
+            if(fd>=0){std::vector<uint8_t> b(65536);ok=::pread(fd,b.data(),b.size(),0)==65536&&!std::memcmp(b.data(),p,65536)&&
+                ::pread(fd,b.data(),b.size(),len-65536)==65536&&!std::memcmp(b.data(),p+len-65536,65536);::close(fd);}
+        }
+        if(!ok){
+            ::mkdir(dir.c_str(),0755);
+            struct statvfs vs{};
+            if(::statvfs(dir.c_str(),&vs)==0&&uint64_t(vs.f_bavail)*vs.f_frsize>uint64_t(len)+(128ull<<20)){
+                const std::string tmp=path+".tmp";
+                const int fd=::open(tmp.c_str(),O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC,0644);
+                if(fd>=0){
+                    size_t done=0;while(done<len){const ssize_t w=::write(fd,p+done,len-done);if(w<=0)break;done+=size_t(w);}
+                    ::close(fd);
+                    if(done==len&&::rename(tmp.c_str(),path.c_str())==0)ok=true;else ::unlink(tmp.c_str());
+                }
+            }else NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"FO2","[FO2 MUSIC] not enough room on the card for %s",path.c_str());
+        }
+        t->path=path;t->state.store(ok?2:3,std::memory_order_release);
+    }
+}
+// Game thread, at each Present: watches the big Ogg buffers, queues the stable ones, maps the files ready.
+void tick(){
+    if(!enabled()||!heaps||!memory)return;
+    static unsigned frame=0;if(++frame%120)return;
+    std::unordered_map<uint32_t,uint32_t> live;   // the big blocks now: address -> capacity
+    heaps->eachBlock([&live](uint32_t a,uint32_t cap,uint32_t){
+        if(cap<(1u<<20)||(a&4095u))return;
+        live[a]=cap;
+        for(auto& t:tracks)if(t->address==a)return;
+        const uint8_t* p=static_cast<const uint8_t*>(memory->address(a,cap));
+        if(std::memcmp(p,"OggS",4))return;
+        auto t=std::make_unique<Track>();t->address=a;t->capacity=cap;tracks.push_back(std::move(t));
+    });
+    for(auto it=tracks.begin();it!=tracks.end();){   // gone (freed while its file was written): forgotten
+        auto l=live.find((*it)->address);
+        if((*it)->state.load()!=1&&!(*it)->mapped&&(l==live.end()||l->second!=(*it)->capacity))it=tracks.erase(it);else ++it;
+    }
+    for(auto& tp:tracks){
+        Track& t=*tp;
+        if(t.mapped||t.state.load()==3||t.state.load()==1)continue;
+        const uint32_t len=mappedLength(t);
+        const uint8_t* p=static_cast<const uint8_t*>(memory->address(t.address,len));
+        if(t.state.load()==0){   // loaded: its last Ogg page (end-of-stream flag) is in place, and nothing changed over two looks
+            const uint8_t* end=static_cast<const uint8_t*>(memory->address(t.address,t.capacity))+t.capacity;
+            bool complete=false;
+            for(const uint8_t* q=end-27;q>=end-65536;--q)if(q[0]=='O'&&!std::memcmp(q,"OggS",4)){complete=(q[5]&4)!=0;break;}
+            const uint64_t tail=fnv(p+len-65536,65536)^fnv(p,4096);
+            if(complete&&t.seen>=2&&tail==t.tail){
+                if(!workerOn){workerOn=true;std::thread(work).detach();}
+                t.state.store(1);{std::lock_guard<std::mutex> l(mutex);queue.push_back(&t);}wake.notify_one();
+            }
+            if(tail!=t.tail)t.seen=0;
+            t.tail=tail;++t.seen;continue;
+        }
+        // state 2: the file holds these bytes; its pages replace the buffer's (identical content, so readers see no change)
+        const int fd=::open(t.path.c_str(),O_RDONLY|O_CLOEXEC);
+        if(fd<0){t.state.store(3);continue;}
+        {   // the buffer still holds what was written (its first and last 4 KB)
+            uint8_t b[4096];
+            if(::pread(fd,b,4096,0)!=4096||std::memcmp(b,p,4096)||::pread(fd,b,4096,len-4096)!=4096||std::memcmp(b,p+len-4096,4096)){::close(fd);t.state.store(3);continue;}
+        }
+        void* at=memory->address(t.address,len);
+        void* r=::mmap(at,len,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_FIXED,fd,0);
+        ::close(fd);
+        if(r==MAP_FAILED){t.state.store(3);continue;}
+        t.mapped=true;mappedBytes+=len;
+        NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"FO2","[FO2 MUSIC] %u KB at %08x now read from %s (%llu MB of music on files)",len>>10,t.address,
+            t.path.c_str()+t.path.rfind('/')+1,(unsigned long long)(mappedBytes>>20));
+    }
+}
+// A freed buffer (guest_heap.h onFree): plain memory again before the heap hands its range out.
+void onFree(uint32_t address,uint32_t capacity){
+    for(auto it=tracks.begin();it!=tracks.end();++it){
+        Track& t=**it;
+        if(t.address!=address)continue;
+        if(t.state.load()==1)return;   // being written: kept until the worker is done (music buffers are not freed in practice)
+        if(t.mapped){const uint32_t len=mappedLength(t);
+            ::mmap(memory->address(address,len),len,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_FIXED|MAP_ANONYMOUS|MAP_NORESERVE,-1,0);mappedBytes-=len;}
+        tracks.erase(it);return;
+    }
+    (void)capacity;
+}
+}  // namespace musicFiles
+extern "C" void fo2MusicFilesFree(uint32_t address,uint32_t capacity){musicFiles::onFree(address,capacity);}
+// FO2_HEAP_STATS=1 (tests): the guest heaps' live bytes every 600 frames.
+static void fo2HeapStats(){
+    static const bool on=[]{const char* e=std::getenv("FO2_HEAP_STATS");return e&&(e[0]=='1'||e[0]=='2');}();
+    static unsigned frame=0;
+    if(!on||!heaps||++frame%600)return;
+    uint64_t live,blocks;uint32_t top1,top2;heaps->stats(live,blocks,top1,top2);
+    std::printf("[FO2 HEAP] live %llu MB in %llu blocks; arena 1 used up to %u MB of 240, arena 2 up to %u MB\n",
+        (unsigned long long)(live>>20),(unsigned long long)blocks,(top1-GuestHeaps::firstArena)>>20,(top2-GuestHeaps::secondArena)>>20);
+    if(!heaps->callerOf)return;
+    // FO2_HEAP_STATS=2: live bytes by allocating caller (guest return address), and by block size
+    std::unordered_map<uint32_t,std::pair<uint64_t,uint32_t>> by;uint64_t sizes[5]={};uint32_t counts[5]={};
+    heaps->eachBlock([&](uint32_t,uint32_t cap,uint32_t caller){auto& v=by[caller];v.first+=cap;++v.second;
+        const int k=cap>=(4u<<20)?4:cap>=(1u<<20)?3:cap>=(256u<<10)?2:cap>=(16u<<10)?1:0;sizes[k]+=cap;++counts[k];});
+    std::vector<std::pair<uint64_t,uint32_t>> v;for(auto& kv:by)v.emplace_back(kv.second.first,kv.first);
+    std::sort(v.rbegin(),v.rend());
+    std::printf("[FO2 HEAP] by size: <16K %llu MB (%u), <256K %llu MB (%u), <1M %llu MB (%u), <4M %llu MB (%u), >=4M %llu MB (%u)\n",
+        (unsigned long long)(sizes[0]>>20),counts[0],(unsigned long long)(sizes[1]>>20),counts[1],(unsigned long long)(sizes[2]>>20),counts[2],(unsigned long long)(sizes[3]>>20),counts[3],(unsigned long long)(sizes[4]>>20),counts[4]);
+    for(size_t i=0;i<v.size()&&i<20;++i)std::printf("[FO2 HEAP] caller %08x: %.1f MB in %u blocks\n",v[i].second,v[i].first/1048576.0,by[v[i].second].second);
+    { int shown=0; heaps->eachBlock([&](uint32_t a,uint32_t cap,uint32_t){ if(cap<(4u<<20)||shown>=40)return; ++shown; const uint8_t* p=static_cast<const uint8_t*>(ptr(a,16)); char s[17]; for(int k=0;k<16;++k)s[k]=(p[k]>=32&&p[k]<127)?char(p[k]):'.'; s[16]=0; std::printf("[FO2 HEAP] block %08x %u KB: %s\n",a,cap>>10,s); }); }
+}
 extern "C" void fo2Autosteer(){
+    fo2HeapStats();
+    musicFiles::tick();
     static const bool on=[]{const char* e=std::getenv("FO2_AUTOSTEER");return e&&e[0]=='1';}();
     static const float gain=[]{const char* e=std::getenv("FO2_AUTOSTEER_GAIN");return e?float(std::atof(e)):1.6f;}();
     if(!on||!memory)return;
@@ -1917,8 +2067,30 @@ static bool fo2MenuEntryShown() {   // only where it changes something: widescre
     return !(e && e[0] == '0') && fo2NativeW && fo2NativeH && fo2NativeW * 3 != fo2NativeH * 4;
 }
 
+// Cars' shadows (options menu, "Car shadows"): each car's shadow texture drawn every frame (0), every other frame (1, the
+// default: the cars take turns, so each frame draws half of them) or not at all (2). Read by the render layer
+// (d3d9_gles.cpp, shadowPassSkipped); kept in car_shadows.txt, or set with FO2_CAR_SHADOWS=0/1/2 until a choice is made.
+constexpr uint32_t portShadowCode = 4607870u;   // + 0 / 1 / 2
+static std::atomic<int> fo2ShadowState{-1};
+extern "C" int fo2ShadowMode() {
+    int v = fo2ShadowState.load(std::memory_order_relaxed);
+    if (v >= 0) return v;
+    v = 1;
+    if (const char* e = std::getenv("FO2_CAR_SHADOWS"); e && e[0] >= '0' && e[0] <= '2') v = e[0] - '0';
+    if (FILE* f = std::fopen("car_shadows.txt", "r")) { const int c = std::fgetc(f); std::fclose(f); if (c >= '0' && c <= '2') v = c - '0'; }
+    fo2ShadowState.store(v, std::memory_order_relaxed);
+    return v;
+}
+
 static bool fo2PortSetting() {
     const uint32_t code = g_eax;
+    if (code >= portShadowCode && code <= portShadowCode + 2) {
+        fo2ShadowState.store(int(code - portShadowCode), std::memory_order_relaxed);
+        if (FILE* f = std::fopen("car_shadows.txt", "w")) { std::fprintf(f, "%u\n", code - portShadowCode); std::fclose(f); }
+        NFS_RUNTIME_LOG(ANDROID_LOG_INFO, "NFSU2", "[FO2] car shadows: %s (options menu)", code == portShadowCode ? "full" : code == portShadowCode + 1 ? "half (every other frame)" : "none");
+        g_eax = 34;
+        return true;
+    }
     if (code == portMenuCode || code == portMenuCode + 1) {
         fo2MenuStretchState.store(int(code - portMenuCode), std::memory_order_relaxed);
         if (FILE* f = std::fopen("menu_stretch.txt", "w")) { std::fprintf(f, "%u\n", code - portMenuCode); std::fclose(f); }
@@ -1957,7 +2129,7 @@ static std::string fo2OptionsMenuScript() {
     for (unsigned i = 0; i < 4; ++i) if (kPortCaps[i] == cap) capIndex = i;
     const int swap = fo2FaceSwapGet ? fo2FaceSwapGet() : 0;
     char head[512];
-    int n = std::snprintf(head, sizeof head, "\nlocal portCap, portSwap, portMenus = %u, %d, %s\n", capIndex, swap ? 1 : 0,
+    int n = std::snprintf(head, sizeof head, "\nlocal portCap, portSwap, portShadows, portMenus = %u, %d, %d, %s\n", capIndex, swap ? 1 : 0, fo2ShadowMode(),
                           fo2MenuEntryShown() ? (fo2MenuStretch() ? "0" : "1") : "nil");
     // render scale: the entry's values name the size each gives (nil: no entry, the size was set with FO2_RENDER)
     if (fo2ScalePct && fo2NativeW && fo2NativeH) {
@@ -1979,6 +2151,9 @@ static std::string fo2OptionsMenuScript() {
   local swapItem = { title=W("FACE BUTTONS"), type=TYPE_VALUE, category="", setting="",
     data = { W("Standard"), W("Swapped (A/B, X/Y)") } }
   table.insert(options_game_pc, 7, capItem)
+  local shadowItem = { title=W("CAR SHADOWS"), type=TYPE_VALUE, category="", setting="",
+    data = { W("Full"), W("Half"), W("None") } }
+  table.insert(options_game_pc, 8, shadowItem)
   local scaleItem
   if portScales then
     local names = {}
@@ -2003,6 +2178,7 @@ static std::string fo2OptionsMenuScript() {
   function menu_options.init(self)
     init(self)
     bind(capItem, function() return portCap end, function(v) portCap = v; GetPaletteColor(4607900 + caps[v + 1]) end)
+    bind(shadowItem, function() return portShadows end, function(v) portShadows = v; GetPaletteColor(4607870 + v) end)
     if scaleItem then
       bind(scaleItem, function() return portScale end, function(v) portScale = v; GetPaletteColor(4608000 + portScales[v + 1][1]) end)
     end
@@ -2070,15 +2246,21 @@ static void fo2SelectOpenSpyCatalog() {
     g_eax = 34; // A valid palette index for the unused return value.
 }
 
-// FO2_ONLINE=0 (fo2.env): the multiplayer menu keeps LAN only, its online entry is taken out.
+// The multiplayer menu's online entry. OpenSpy, the server it used, closed in December 2026: the entry shows only with
+// a server named in FO2_ONLINE_SERVER (fo2.env; see hostByName) or with FO2_ONLINE=1; FO2_ONLINE=0 always hides it.
 static bool fo2OnlineEnabled() {
-    static const bool on = [] { const char* e = std::getenv("FO2_ONLINE"); return !e || e[0] != '0'; }();
+    static const bool on = [] {
+        const char* e = std::getenv("FO2_ONLINE");
+        if (e && e[0]) return e[0] != '0';
+        const char* server = std::getenv("FO2_ONLINE_SERVER");
+        return server && server[0];
+    }();
     return on;
 }
 
 static std::string fo2MultiplayerMenuScript() {
     if (!fo2OnlineEnabled()) {
-        std::printf("[FO2] online play off (FO2_ONLINE=0)\n");
+        std::printf("[FO2] online play off (no FO2_ONLINE_SERVER, or FO2_ONLINE=0)\n");
         return R"lua(
 if PC and menu_multiplayer then
   local create = menu_multiplayer.create

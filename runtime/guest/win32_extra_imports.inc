@@ -160,7 +160,10 @@ void virtualQuery(){  // (address, MEMORY_BASIC_INFORMATION*, length) -> 28
 }
 void globalMemoryStatus(){  // MEMORYSTATUS: the handheld's memory as a 2009 PC would see it
     const uint32_t out=arg(0);
-    write32(out,32);write32(out+4,40);write32(out+8,0x40000000u);write32(out+12,0x30000000u);
+    // FO2_MEMORY_MB (test): the physical memory reported (default 1024, three quarters of it free)
+    static const uint32_t mb=[]{const char* e=std::getenv("FO2_MEMORY_MB");const int v=e?std::atoi(e):0;return v>=64&&v<=2048?uint32_t(v):1024u;}();
+    static bool logged=false;if(!logged){logged=true;std::printf("[FO2] GlobalMemoryStatus: %u MB reported\n",mb);}
+    write32(out,32);write32(out+4,40);write32(out+8,mb<<20);write32(out+12,(mb<<20)/4*3);
     write32(out+16,0x60000000u);write32(out+20,0x50000000u);write32(out+24,0x7ffe0000u);write32(out+28,0x70000000u);
     ret(0,1);
 }

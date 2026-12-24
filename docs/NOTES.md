@@ -17,7 +17,7 @@ Dates: November 2026.
 
 **Data first used: the retail CD release with patch 1.2**: `fo2a.bfs` (1.86 GB),
 `fo2b.bfs` (1.21 GB), `fo2c.bfs`, `patch1.bfs` (patch 1.2) and their `filesystem` / `patch` lists, with
-`FlatOut2.exe` and `d3dx9_30.dll` from above: the CD's own exe cannot be lifted, and this exe is
+`FlatOut2.exe` and `d3dx9_30.dll` from above: the CD's own exe cannot be lifted (section 7), and this exe is
 the same build without the copy protection. With these archives the boot reaches the same point
 (`D3DXCreateEffect`).
 Since then the port runs on the GOG / Zoom data, and its releases hold none of the game's files.
@@ -558,7 +558,7 @@ as on Windows, and logged with the last operations on that section (csNote / csD
 resolver, I, D, U). Installed on the RG34XX-SP (MD5 9192018b...). The GKD still has 9acebea6... (threads under the machine): it was
 off the network when this build was ready. To send a build there: gzip it (30 MB instead of 95) and `scp -l 6000`.
 
-**Second RG351P (dArkOS, Debian 13; the first one no longer powers on).** The user copied the old
+**Second RG351P (dArkOS, Debian 13, 192.168.1.17 on 2026-11-16; the first one no longer powers on).** The user copied the old
 "RG351P - pret a jouer" folder there (CD archives with the GOG / Zoom exe, a build from before v1.0.0, kept as fo2.aarch64.old; old
 launcher kept as flatout2/launcher.old). Installed: build 9192018b... and the current launcher. Automatic races, music at 80%, 170 s
 (session scripts r351.ps1 / run351.sh / consum.sh): old build at the 30 FPS cap 26.3 FPS, 65 frames over 50 ms in the race (its
@@ -585,7 +585,7 @@ by hand to work/gen/recomp_0001.c as the lifter would (`RECOMP_HOOK(0x0041A7F0u)
 compiled again (guest-obj and guest-obj-pgo). Installed on the RG34XX-SP: MD5 4cbb1e7d...
 
 **State before the user's v1.1.0 measurements (2026-11-16).** Build 4cbb1e7d... (PGO guest objects, engine sound guard) is on the
-three consoles: RG34XX-SP, GKD Pixel II, second RG351P. Control races with music at the old
+three consoles: RG34XX-SP (192.168.1.19), GKD Pixel II (.20 that day), second RG351P (.17). Control races with music at the old
 30 FPS cap: GKD 30.0 FPS, 2 frames over 50 ms, 1 dry spell; RG351P 29.1 FPS, 3 frames over 50 ms, none. One launcher from now on:
 `port/FlatOut 2.sh` defaults to 60 FPS on every console (FO2_CAP=30 in fo2.env for a steady 30; a copy named "... 30 FPS" still
 caps at 30), pushed to the three consoles (previous one kept as flatout2/launcher.prev). The release package, README and BUILD.md
@@ -657,7 +657,7 @@ the second GetDeviceState site 0x5C3FEE (sub_005C3F90, a 0x110 / 0x114 state, an
 ControllerLayout select the reader. The RG34XX-SP is back to the keyboard setup (fo2.env removed, Controller = 0).
 
 **Other releases of the game (after 2.0.0).** A user reported that "the GOG version does not work": the launcher refused
-any FlatOut2.exe but the lifted one (MD5), and the runtime any file of another size. The retail 1.2 exe is the
+any FlatOut2.exe but the lifted one (MD5), and the runtime any file of another size. The retail CD exe (unpacked) is the
 same build as the Zoom one (link stamp 0x451D02BD, same IAT addresses): compared page by page, .rdata differs only in the
 IAT thunks, the GameSpy -> OpenSpy host names, the debug directory and the original import tables, .data in 21 bytes
 (host names); Zoom added one import, fo2_zoom.dll!ZOOM_Init, in an import table at the end of the image (nothing calls it).
@@ -667,10 +667,10 @@ bytes) maps the file, compares its pages, and: the tested exe binds its own impo
 differs in at most 12 pages and code in at most 64 binds the imports from the profile (its own table can be missing or a
 wrapper's) and shows a notice in the game for 25 s (d3d9SetNotice, FO2_NOTICE_SEC); anything else is refused with a
 message (FO2_ANY_EXE=1 tries it). The code pages count: the lifted code reads .text at run time (switch tables): with
-.text zeroed (an encrypted DRM wrapper) the game stops at once ("ITAIL unresolved 0"), with the .text of a protected retail copy (2,059
+.text zeroed (an encrypted DRM wrapper) the game stops at once ("ITAIL unresolved 0"), with the CD dump's .text (2,059
 functions replaced by its protection) in the first race. Tests on the RG34XX-SP with variants built from the Zoom exe and
-a retail 1.2 copy (scratchpad mksim.py): Zoom code + retail data and no import table (what a GOG / retail 1.2 exe should be): a whole
-race at 58 FPS with the notice; protected code, zeroed code and scrambled data: refused. The launcher also finds the game in a
+the CD dump (scratchpad mksim.py): Zoom code + CD data and no import table (what a GOG / retail 1.2 exe should be): a whole
+race at 58 FPS with the notice; CD code, zeroed code and scrambled data: refused. The launcher also finds the game in a
 folder copied inside gamedata/ (moved up), any case of FlatOut2.exe, and d3dx9_30.dll in a subfolder, or tells where to
 get it (C:\Windows\SysWOW64 of a Windows PC). Not tested with a real GOG or Steam exe (the user owns neither).
 Then (the user asked to make refused copies work): the lifted code reads nothing of .text but the switch tables (347
@@ -736,3 +736,30 @@ they point to) and switch cases. 4,872 functions, 57 MB of C, 2,463 unimplemente
 
 By then: CRT, archives, FMOD, DirectInput and the D3D9 device (720x480 on the Mali, GLES 3.2 context) are up,
 and the game has written `Savegame/options.cfg` and `device.cfg`.
+
+## 7. The CD release's flatout2.exe
+
+The CD release ("FlatOut 2 No-Steam (Windows Version)": `fo2a/b/c.bfs`, `patch1.bfs` of patch 1.2) ships
+a `flatout2.exe` of 5,761,024 bytes (MD5 `a4ee57f7...`, file date 2022) with only 4 kernel32 imports.
+- It is UPX-packed with the signature scrubbed (sections `blood` / `is` / `pumpin`). `scripts/unpack_exe.py`
+  replays the stub: NRV2E, the E8 call filter (31,310 calls), the 12-DLL / 241-entry import table, entry
+  0x602638. The result is the same build as the Zoom exe (same link timestamp 2006-09-29 11:25:49, same
+  entry point, `.data` equal but for 21 bytes, same imports minus `fo2_zoom.dll`).
+- Unpacked, the code is still not the original: 2,059 functions of `.text` (328 KB) are replaced by
+  `jmp [ptr]` into a 34 MB region past the image (0x941000..0x29E2000), with junk bytes between
+  instructions: the remains of the disc copy protection, dumped by a no-CD crack. Lifting it would mean
+  undoing that protection's code obfuscation function by function; not done.
+
+**GL thread (2026-12-19, RG34XX-SP Knulli).** On busy scenes the render thread was the limit: about 18 us per draw, 12 of
+them in the Mali driver and 6 in this layer. `runtime/d3d9_gles/gl_defer.h` splits it in two. The render thread still
+translates D3D9 but writes every GL call into a 16 MB ring as a small closure (the bytes a call points at are copied:
+uniforms, buffer and texture data, client-side vertex arrays and indices); a "gl" thread, which owns the context, replays
+the ring. Calls with a result (glGet*, glGen*, glCreate*, glCheckFramebufferStatus, glReadPixels, lookups of entry points)
+wait for the GL thread. The thread is opened by the device before it creates its context, so the context, the
+presenter's second context and every GL object are made there. `presenter::submit` picks the next back buffer at once
+and leaves the fence and the hand-over to the GL thread; the game's "previous Present done" comes from the GL thread too,
+so the frame arenas are never reused early. City start grid: about 50 FPS for 1,067 draws against 40.5 before (render
+thread 24.6 -> 10.4 ms a frame); the game thread is the limit after that. FO2_GL_THREAD=0: as before.
+Every GL call must go through the wrappers: the frame counters' `#define glClear(m) (..., ::glClear(m))` called the
+driver directly from the render thread (no context there: nothing happened), so no target was ever cleared (black
+ground and cars, from the never-cleared car shadow textures). Calls through driver pointers use GLD_CALLPTR.

@@ -10,6 +10,13 @@ FlatOut 2 (PC) statically recompiled to native ARM64 Linux, as a PortMaster-styl
 
 [Download the latest version from the Releases](https://github.com/badcats72/flatout2-portmaster/releases/latest).
 
+**2.5.0**
+- Smoother races: the drawing now runs on two threads, so the slowest moments are much less slow (City on the RG34XX-SP: lowest FPS up from 42 to 55).
+- Better performance on consoles with 1 GB of memory (RG351P, GKD Pixel II…): the game's music is read from files on the card instead of being held in memory.
+- New option in Options > Game options: **Car shadows** (Full, Half, None). Half, the default, draws each car's shadow every other frame.
+- The RG34XX-SP now renders at 100% by default (720x480): it runs about as fast as 90%.
+- Online: OpenSpy has closed, so the online entry is hidden; it comes back when you name a replacement server in `fo2.env` (see [Online multiplayer](#online-multiplayer)).
+
 **2.4.1**
 - Steering comes back on its own after a remap in the Controls menu broke it.
 - Menu text is sharp again on muOS.
@@ -155,9 +162,10 @@ The new bindings are installed once over the earlier ones (kept as `Savegame/am<
 The game's own Options > Controls menu can remap the controls and set the steering's dead zone, saturation and sensitivity. Your changes are kept. Steering, though, must stay on the stick: on a console without one, the d-pad only acts as the stick in a race, so remapping STEER LEFT / RIGHT in the menu would put it on the d-pad's buttons, and the car would no longer steer. If that happens, the launcher puts the default bindings back at the next launch (your file is kept as `Savegame/am<guid>.dat.before-reset`). `FO2_RESET_PAD=1` in `fo2.env` resets all the bindings on purpose.
 
 - **Options > Controller options > Face buttons:** *Swapped* exchanges A/B and X/Y, for systems that report them the other way round (the same as Select + L1).
-- **Options > Game options > Render scale:** 100% (the screen's own resolution), 90, 75 or 50%, each shown with the size it gives. The default is 100%, except 90% on the RG34XX-SP (648x432, as before). It applies at the next start (`render_scale.txt`). A lower scale is faster and softer.
+- **Options > Game options > Render scale:** 100% (the screen's own resolution), 90, 75 or 50%, each shown with the size it gives. The default is 100% (on the RG34XX-SP, 720x480 runs about as fast as 648x432: the processor is the limit). It applies at the next start (`render_scale.txt`). A lower scale is faster and softer.
 - **Options > Game options > Menus:** *Full screen* (default) stretches the menus, loading screens and videos to the whole screen, as before 2.4; *4:3* keeps their shape, with black bars. It applies at once (`menu_stretch.txt`) and only shows on a screen that is not 4:3 with the wider view on. Races keep the wider view either way.
 - **Options > Game options > Frame rate limit:** 30, 60 (default), 90 or 120 FPS. It applies at once and is kept (`frame_cap.txt`, which wins over the launcher's limit). The screen's refresh rate still limits what you see.
+- **Options > Game options > Car shadows:** *Full* draws every car's shadow at each frame; *Half* (default) draws each one every other frame, the cars taking turns, which is hard to tell apart and a little faster; *None* removes them. It applies at once (`car_shadows.txt`).
 
 | Combination | Action |
 |---|---|
@@ -168,11 +176,14 @@ The game's own Options > Controls menu can remap the controls and set the steeri
 
 ## Online multiplayer
 
-Races over the Internet through [OpenSpy](https://openspy.net), the community replacement of the closed GameSpy servers. In the game, choose Multiplayer, then **Online (PC)** or **Online (Zoom Platform)**: OpenSpy keeps the rooms of the PC (Steam, GOG) and Zoom Platform releases in two separate lists, and a room you create appears in the list you picked. Then *Find Games* to join a room, or *Create Game* to host one. Tested between an RG34XX-SP and a GKD Pixel II, and by joining a PC player's room.
+**OpenSpy, the server this port used for online play, closed in December 2026.** The online entry is now hidden from the Multiplayer menu. LAN play is not affected.
+
+If a community server that replaces GameSpy for FlatOut 2 comes up, you can use it: put its domain in `fo2.env`, for example `FO2_ONLINE_SERVER=example.org`. The online entry then comes back, and the game's GameSpy addresses (`flatout2pc.ms1.gamespy.com` and the like) go to that domain instead. `FO2_ONLINE=1` shows the entry without a server, `FO2_ONLINE=0` always hides it.
+
+How it worked with OpenSpy: in the game, choose Multiplayer, then **Online (PC)** or **Online (Zoom Platform)** (two separate room lists), then *Find Games* to join a room or *Create Game* to host one. Tested between an RG34XX-SP and a GKD Pixel II, and by joining a PC player's room.
 
 - Your name online is the name of the game profile you chose at start-up.
 - Only players with the same game data can see each other's rooms (the game compares a checksum of its main script).
-- Without a network, the game starts and plays as usual: only the online menu cannot connect. `FO2_ONLINE=0` in `fo2.env` takes the online entry out of the menu.
 - The online support comes from [MisterRnobe](https://github.com/MisterRnobe) (see [Other platforms](#other-platforms)).
 
 ## LAN multiplayer
@@ -209,7 +220,7 @@ Up to 8 players over the same Wi-Fi network: in the game, choose Multiplayer, th
 
 ## Version
 
-Current version: **2.4.1**. See the [Releases](https://github.com/badcats72/flatout2-portmaster/releases) for what changed.
+Current version: **2.5.0**. See the [Releases](https://github.com/badcats72/flatout2-portmaster/releases) for what changed.
 
 ## Advanced settings
 
@@ -226,6 +237,9 @@ Optional file `ports/flatout2/fo2.env`, one `VARIABLE=value` per line:
 | `FO2_HUD_EDGES=0` | Race HUD in the 4:3 middle of a wide or square screen instead of at its edges |
 | `FO2_SWAP_ABXY=1` | Start with A/B and X/Y swapped |
 | `FO2_KEEP_SETTINGS=1` | Keep the game's own graphics settings (the launcher otherwise forces the lowest) |
+| `FO2_CAR_SHADOWS=2` | Car shadows until a choice is made in the options: 0 Full, 1 Half (default), 2 None |
+| `FO2_GL_THREAD=0` | Drawing on one thread, as before 2.5. Try it if you get a black screen or a broken picture |
+| `FO2_MUSIC_FILES=0` | Keep the music in memory. By default, on consoles with 1.2 GB of memory or less, the music is copied once to `gamedata/musiccache` (about 290 MB on the card) and read from there; `FO2_MUSIC_FILES=1` does it on any console |
 | `NFSU2_SHOW_FPS=1` | FPS counter on at launch |
 | `FO2_STICK_DEADZONE=15` | Stick dead zone in percent (15 by default). Raise it if your stick drifts |
 | `FO2_NO_STICKS=1` | Ignore the stick axes (set by the launcher when PortMaster says the console has no sticks) |
@@ -233,7 +247,8 @@ Optional file `ports/flatout2/fo2.env`, one `VARIABLE=value` per line:
 | `FO2_DIRECTINPUT_PAD=0` | Keyboard controls of 1.x (digital steering) instead of the gamepad |
 | `FO2_RESET_PAD=1` | Put the default control bindings back at every launch (remove the line afterwards to keep your own) |
 | `FO2_LAN=0` | LAN off |
-| `FO2_ONLINE=0` | Online entry taken out of the multiplayer menu |
+| `FO2_ONLINE_SERVER=example.org` | A server that replaces GameSpy for online play: the game's GameSpy addresses go to this domain, and the online entry shows in the menu |
+| `FO2_ONLINE=0` | Online entry always hidden (`FO2_ONLINE=1`: shown even without a server) |
 | `FO2_WIFI_AWAKE=0` | Leave the Wi-Fi's power saving on during LAN games |
 | `FO2_NET_TRACE=1` | Logs every online connection (sent and received data) in `log.txt`, for diagnosing a network problem |
 | `FO2_UPDATE_CHECK=0` | No check for a newer release at launch |
