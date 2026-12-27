@@ -11,7 +11,11 @@ param(
     [Parameter(Mandatory)] [string]$Out,
     [int]$Jobs = [Environment]::ProcessorCount,
     # linker script placing the hot functions together; the guest objects must be built with -ffunction-sections
-    [string]$OrderFile = ''
+    [string]$OrderFile = '',
+    # keep the debug info and symbols (profiling builds only: never ship it)
+    [switch]$KeepDebug,
+    # more compiler flags for the host sources (diagnostics, e.g. -DFO2_CALL_STATS)
+    [string[]]$ExtraFlags = @()
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -22,7 +26,7 @@ $mojo = "$root\third_party\mojoshader"
 New-Item -ItemType Directory -Force "$Out\obj", "$Out\stubs" | Out-Null
 
 $target = @('-target', 'aarch64-linux-gnu.2.28', '-mcpu=cortex_a53')
-$opt = @('-O2', '-g', '-DNDEBUG', '-fno-strict-aliasing', '-ffp-contract=off', '-ffunction-sections')
+$opt = @('-O2', '-g', '-DNDEBUG', '-fno-strict-aliasing', '-ffp-contract=off', '-ffunction-sections') + $ExtraFlags
 $mojoDef = @('-DSUPPORT_PROFILE_ARB1=0', '-DSUPPORT_PROFILE_ARB1_NV=0', '-DSUPPORT_PROFILE_HLSL=0', '-DSUPPORT_PROFILE_METAL=0',
     '-DSUPPORT_PROFILE_D3D=0', '-DSUPPORT_PROFILE_BYTECODE=0', '-DSUPPORT_PROFILE_SPIRV=0', '-DSUPPORT_PROFILE_GLSPIRV=0',
     '-DMOJOSHADER_DEPTH_CLIPPING', '-DMOJOSHADER_FLIP_RENDERTARGET')
@@ -87,6 +91,7 @@ $objs = @(Get-ChildItem "$Out\obj\*.o" | ForEach-Object FullName) + @(Get-ChildI
 $link = @('c++', '-o', "$Out\fo2.aarch64") + $target + $objs + @("$DevLibs\libSDL2-2.0.so.0",
     "$Out\stubs\libGLESv2.so.2", "$Out\stubs\libEGL.so.1", '-lpthread', '-ldl', '-lm', '-rdynamic', '-no-pie',
     '-Wl,--allow-shlib-undefined', '-Wl,--strip-debug')   # no debug info in the shipped binary (it held the build machine's paths)
+if ($KeepDebug) { $link = @($link | Where-Object { $_ -ne "-Wl,--strip-debug" }) }
 if ($OrderFile) { $link += @("-Wl,-T,$OrderFile") }   # a linker script: SECTIONS { .text.hot : { *(.text.<function>) ... } } INSERT BEFORE .text;
 $result = & $Zig @link 2>&1 | Out-String
 if ($LASTEXITCODE -ne 0) {

@@ -132,6 +132,7 @@ case "$MODEL" in
              export FO2_SWAP_ABXY="${FO2_SWAP_ABXY:-1}"                     # ROCKNIX's mapping has A/B and X/Y the other way round
            else
              DEFAULT_DRIVER=KMSDRM                                           # ZyperOS: its mapping is already the right way round
+             export FO2_AUDIO_GAIN="${FO2_AUDIO_GAIN:-0.8}"                  # ZyperOS: full-scale peaks crackle; headroom and a soft knee
            fi
            export FO2_VIDEO_THREADS="${FO2_VIDEO_THREADS:-3}" FO2_VIDEO_FAST="${FO2_VIDEO_FAST:-1}" ;;
   *RG351*) DEFAULT_DRIVER=KMSDRM; DEFAULT_CAP=60; rk3326_picture   # dArkOS, RK3326, 480x320 panel mounted rotated

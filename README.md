@@ -10,6 +10,15 @@ FlatOut 2 (PC) statically recompiled to native ARM64 Linux, as a PortMaster-styl
 
 [Download the latest version from the Releases](https://github.com/badcats72/flatout2-portmaster/releases/latest).
 
+**2.6.0**
+- New **PORT OPTIONS** page in Options: performance overlay, its style and background, A/B X/Y swap, Potato mode, intro videos. Opening it shows the hotkeys.
+- **Performance overlay**: Minimal, Standard, Full or Extra (with a frame-time graph), in a Classic style (top left) or a Modern one (top centre), in three sizes. L2 + R2 or Select + R3 hides it, or shows the full one.
+- **Vibration** on consoles with a rumble motor: turn on Force feedback in Options > Controller options. Crashes and impacts are felt.
+- **Potato mode**: 75% resolution, half-size textures, no car shadows, no sparks or dust, for the weakest consoles.
+- **Render scale AUTO**: the resolution drops to 75% only when the graphics chip falls behind, then comes back.
+- About 4% less processor time for the game in busy scenes.
+- GKD Pixel II under ZyperOS: the sound no longer crackles on loud moments.
+
 **2.5.0**
 - Smoother races: the drawing now runs on two threads, so the slowest moments are much less slow (City on the RG34XX-SP: lowest FPS up from 42 to 55).
 - Better performance on consoles with 1 GB of memory (RG351P, GKD Pixel II…): the game's music is read from files on the card instead of being held in memory.
@@ -161,16 +170,26 @@ The new bindings are installed once over the earlier ones (kept as `Savegame/am<
 
 The game's own Options > Controls menu can remap the controls and set the steering's dead zone, saturation and sensitivity. Your changes are kept. Steering, though, must stay on the stick: on a console without one, the d-pad only acts as the stick in a race, so remapping STEER LEFT / RIGHT in the menu would put it on the d-pad's buttons, and the car would no longer steer. If that happens, the launcher puts the default bindings back at the next launch (your file is kept as `Savegame/am<guid>.dat.before-reset`). `FO2_RESET_PAD=1` in `fo2.env` resets all the bindings on purpose.
 
-- **Options > Controller options > Face buttons:** *Swapped* exchanges A/B and X/Y, for systems that report them the other way round (the same as Select + L1).
-- **Options > Game options > Render scale:** 100% (the screen's own resolution), 90, 75 or 50%, each shown with the size it gives. The default is 100% (on the RG34XX-SP, 720x480 runs about as fast as 648x432: the processor is the limit). It applies at the next start (`render_scale.txt`). A lower scale is faster and softer.
+- **Options > Game options > Render scale:** 100% (the screen's own resolution), 90, 75 or 50%, each shown with the size it gives, or **AUTO**: full size, dropping to 75% at most only while the graphics chip falls behind. The default is 100% (on the RG34XX-SP, 720x480 runs about as fast as 648x432: the processor is the limit). A fixed scale applies at the next start (`render_scale.txt`); AUTO at once (`dynamic_res.txt`). A lower scale is faster and softer.
+- The game's Texture quality and View distance entries are gone from Game options: the launcher sets both to their minimum at every start anyway (`FO2_KEEP_SETTINGS=1` keeps them, and the entries).
 - **Options > Game options > Menus:** *Full screen* (default) stretches the menus, loading screens and videos to the whole screen, as before 2.4; *4:3* keeps their shape, with black bars. It applies at once (`menu_stretch.txt`) and only shows on a screen that is not 4:3 with the wider view on. Races keep the wider view either way.
 - **Options > Game options > Frame rate limit:** 30, 60 (default), 90 or 120 FPS. It applies at once and is kept (`frame_cap.txt`, which wins over the launcher's limit). The screen's refresh rate still limits what you see.
 - **Options > Game options > Car shadows:** *Full* draws every car's shadow at each frame; *Half* (default) draws each one every other frame, the cars taking turns, which is hard to tell apart and a little faster; *None* removes them. It applies at once (`car_shadows.txt`).
 
+**Options > PORT OPTIONS** (the fifth icon; opening it shows the hotkeys, B closes them):
+- **Overlay:** Off (default), Minimal (FPS), Standard (FPS, processor and graphics chip load and temperature, memory, battery), Full (also clocks, times per frame, memory in MB, minimum, average, maximum and 1% low FPS), Extra (Full and a frame-time graph). `overlay.txt`
+- **Overlay style:** Classic (lines at the top left, as MSI Afterburner's OSD) or Modern (a panel at the top centre), each small, medium or large. `overlay_style.txt`, `overlay_size.txt`
+- **Overlay background:** None, Light, Medium (default) or Dark. `overlay_bg.txt`
+- **A/B X/Y:** *Swapped* exchanges A/B and X/Y, for systems that report them the other way round (the same as Select + L1). It was in Controller options before 2.6.
+- **Potato mode:** draws at 75%, samples the textures at half size, and drops the car shadows and the sparks and dust, for the weakest consoles. It applies at once. `potato.txt`
+- **Videos (restart):** the intro and menu videos on or off. `videos.txt`
+
+**Vibration:** on a console with a rumble motor, Options > Controller options > Force feedback *On* makes the console vibrate on crashes, impacts and landings (Force level sets how much).
+
 | Combination | Action |
 |---|---|
 | **Select + L1** | Swaps A/B and X/Y, remembered. Use it once if your buttons are the wrong way round |
-| **L2 + R2** | Shows or hides the FPS counter, which counts from that moment |
+| **L2 + R2** or **Select + R3** | Hides the overlay, or shows the full one (statistics counted from that moment) |
 | **L1 + R2** | Screenshot, saved as `ports/flatout2/screenshot_N.ppm` |
 | **Select + Start** | Quit |
 
@@ -240,7 +259,14 @@ Optional file `ports/flatout2/fo2.env`, one `VARIABLE=value` per line:
 | `FO2_CAR_SHADOWS=2` | Car shadows until a choice is made in the options: 0 Full, 1 Half (default), 2 None |
 | `FO2_GL_THREAD=0` | Drawing on one thread, as before 2.5. Try it if you get a black screen or a broken picture |
 | `FO2_MUSIC_FILES=0` | Keep the music in memory. By default, on consoles with 1.2 GB of memory or less, the music is copied once to `gamedata/musiccache` (about 290 MB on the card) and read from there; `FO2_MUSIC_FILES=1` does it on any console |
-| `NFSU2_SHOW_FPS=1` | FPS counter on at launch |
+| `FO2_OVERLAY=3` | Overlay level until a choice is made in the options: 0 off, 1 minimal, 2 standard, 3 full, 4 extra |
+| `FO2_OVERLAY_STYLE=1` | 0 Classic, 1 Modern (`FO2_OVERLAY_SIZE`: 0 small, 1 medium, 2 large; `FO2_OVERLAY_BG`: 0 none to 3 dark) |
+| `FO2_POTATO=1` | Potato mode until a choice is made in the options |
+| `FO2_DYNAMIC_RES=1` | Render scale AUTO until a choice is made in the options |
+| `FO2_VIDEOS=0` | No intro or menu videos |
+| `FO2_RUMBLE=0` | No vibration (the controller then reports no force feedback) |
+| `FO2_VIBRATION=3` | Vibration strength: 0 off, 1 low, 2 normal (default), 3 strong |
+| `FO2_AUDIO_GAIN=0.8` | Output volume below 1 with soft peaks, against crackle (0.8 by default under ZyperOS) |
 | `FO2_STICK_DEADZONE=15` | Stick dead zone in percent (15 by default). Raise it if your stick drifts |
 | `FO2_NO_STICKS=1` | Ignore the stick axes (set by the launcher when PortMaster says the console has no sticks) |
 | `FO2_DPAD_RAMP_MS=150` | Time for the d-pad to reach full steering, in milliseconds (0: at once) |

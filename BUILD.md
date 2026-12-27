@@ -39,6 +39,12 @@ $gen  = "$repo\work\gen"
 & "$repo\scripts\lw\lw.ps1" -Python $py -Gen $gen
 ```
 
+Then, since 2.6.0, rewrite the guest memory accesses for 64-bit addressing (about 4% less processor time for the game; needs Perl, which comes with Git for Windows):
+
+```powershell
+perl "$repo\scripts\addr64.pl" (Get-ChildItem "$gen\*recomp_*.c").FullName
+```
+
 The runtime's profile of the exe (page hashes, import slots) and the switch tables it restores over a copy whose code differs are generated from the lifted exe and the lifted code. They are in the repository; generate them again after a new lift:
 
 ```powershell

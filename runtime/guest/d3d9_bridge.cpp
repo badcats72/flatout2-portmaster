@@ -52,7 +52,7 @@ void setD3D9RenderSize(unsigned width,unsigned height){
 extern "C" ANativeWindow* dxvkCreateTestWindow();
 extern "C" void dxvkDestroyTestWindow(ANativeWindow* window);
 #endif
-namespace rt{void forgetBufferShadow(uint32_t address);void forgetTextureLocks(uint32_t address);}  // d3d9_render_thread.inc (R36S)
+namespace rt{void forgetBufferShadow(uint32_t address);void forgetTextureLocks(uint32_t address);void forgetCachedHandle(uint32_t address);void noteRetired(uint32_t address);}  // d3d9_render_thread.inc (R36S)
 extern thread_local bool g_glesDeferBufferGL;  // ports/r36s/d3d9_gles: buffers created off the render thread
 extern thread_local bool g_glesDeferTextureGL; // ports/r36s/d3d9_gles: 2D textures created off the render thread
 // ports/r36s/d3d9_gles: upload a whole level already decoded from DXT (false = use LockRect/UnlockRect)
@@ -142,10 +142,14 @@ void retireGuestObject(uint32_t address){
 #if defined(NFS_R36S)
     if(found->second.kind==Kind::VertexBuffer||found->second.kind==Kind::IndexBuffer)::rt::forgetBufferShadow(address);
     if(found->second.kind==Kind::Texture)::rt::forgetTextureLocks(address);
+    ::rt::forgetCachedHandle(address);
 #endif
     if(isTextureKind(found->second.kind))textureChurn.fetch_add(1,std::memory_order_release);
     uint32_t methodTable;std::memcpy(&methodTable,pointer(address),4);
     freeGuest(methodTable);freeGuest(address);addresses.erase(found->second.native);objects.erase(found);handlesRetiredEpoch.fetch_add(1,std::memory_order_release);
+#if defined(NFS_R36S)
+    ::rt::noteRetired(address);
+#endif
 }
 }  // namespace
 extern "C" uint32_t nfsD3dTextureChurn(){return textureChurn.load(std::memory_order_acquire);}

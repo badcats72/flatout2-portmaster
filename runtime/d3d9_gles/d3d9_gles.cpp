@@ -26,6 +26,7 @@ extern "C" bool nfsParallelGuest();  // guest_runtime.cpp: guest threads run in 
 #include <cstring>
 #include <deque>
 #include <dirent.h>
+#include <ctime>
 #include <dlfcn.h>
 #if !defined(__ANDROID__)
 #include <execinfo.h>
@@ -955,8 +956,11 @@ STDMETHODIMP IDirect3D9GLES::CreateDevice(UINT Adapter, D3DDEVTYPE DeviceType, H
 // average, FO2_SHARPEN, default 0.6, 0 = off) brings the text's edges back, and a 1-pixel bright stroke the
 // average would halve (the game's bitmap fonts) keeps its brightest tap (FO2_TEXT_BOOST).
 std::atomic<bool> g_screenshotRequest{false};   // L1 + R2 (main.cpp): the next frame shown is saved
+float g_dynScale = 1.0f;   // dynamic resolution: the share of the back buffer the frame is drawn in (applyViewportAndScissor)
+static inline GLint dynScaled(GLint v, float s) { return s == 1.0f ? v : static_cast<GLint>(std::lround(v * s)); }
 
-static void scaleBlit(GLuint tex, float bw, float bh, int screenW, int screenH, GLuint& prog, GLint& texLoc, uint32_t frame) {
+// uvs: the share of the buffer the frame was drawn in (dynamic resolution: the bottom-left uvs x uvs of it)
+static void scaleBlit(GLuint tex, float bw, float bh, int screenW, int screenH, GLuint& prog, GLint& texLoc, uint32_t frame, float uvs = 1.0f) {
     if (!prog) {
         const char* vs =
             "attribute vec2 a_pos; attribute vec2 a_uv; varying highp vec2 v_uv;\n"
@@ -996,7 +1000,7 @@ static void scaleBlit(GLuint tex, float bw, float bh, int screenW, int screenH, 
     float ex = 1.0f, ey = 1.0f;
     if (bw / bh > lw / lh) ey = (lw / lh) / (bw / bh); else ex = (bw / bh) / (lw / lh);
     struct V { float x, y, u, v; };
-    V q[4] = {{-ex, -ey, 0, 0}, {ex, -ey, 1, 0}, {-ex, ey, 0, 1}, {ex, ey, 1, 1}};
+    V q[4] = {{-ex, -ey, 0, 0}, {ex, -ey, uvs, 0}, {-ex, ey, 0, uvs}, {ex, ey, uvs, uvs}};
     for (V& p : q) {
         const float x = p.x, y = p.y;
         if (g_nfsScreenRotation == 90) { p.x = y; p.y = -x; }
@@ -1126,7 +1130,7 @@ static void scaleBlit(GLuint tex, float bw, float bh, int screenW, int screenH, 
 namespace presenter {
 constexpr int kMaxSlots = 3;
 struct Slot { GLuint tex = 0, fbo = 0; bool busy = false; void* readFence = nullptr; };   // readFence: the presenter's copy of it to the screen
-struct Item { int slot; GLuint tex; void* fence; float bw, bh; int sw, sh; uint32_t frame; };
+struct Item { int slot; GLuint tex; void* fence; float bw, bh; int sw, sh; uint32_t frame; float uvs = 1.0f; };
 typedef void* (*PfnCur)(void);
 typedef unsigned (*PfnMakeCurrent)(void*, void*, void*, void*);
 typedef const char* (*PfnQueryString)(void*, int);
@@ -1207,7 +1211,7 @@ static void threadMain() {
             S.deleteSync(it.fence);
         }
         const auto t1 = clk::now();
-        scaleBlit(it.tex, it.bw, it.bh, it.sw, it.sh, prog, texLoc, it.frame);
+        scaleBlit(it.tex, it.bw, it.bh, it.sw, it.sh, prog, texLoc, it.frame, it.uvs);
         // A fence behind the copy to the screen: the render context waits for it (on the GPU) before it draws into this buffer
         // again. Releasing the buffer on the CPU side alone let the next frame's clear and draws overtake the copy on the Mali
         // (black or half-drawn frames: once the GL thread made the GPU the limit, often).
@@ -1367,7 +1371,7 @@ void waitSlotRead(int slot) {
 }
 
 // End of frame on the render thread: hand the finished buffer over and switch to the next free one.
-void submit(float bw, float bh, int sw, int sh, uint32_t frame) {
+void submit(float bw, float bh, int sw, int sh, uint32_t frame, float uvs = 1.0f) {
     using clk = std::chrono::steady_clock;
     if (gldefer::recording()) {
         // GL thread: the next buffer is chosen here at once (the render thread records the next frame into it); the GL thread
@@ -1379,7 +1383,7 @@ void submit(float bw, float bh, int sw, int sh, uint32_t frame) {
             void* fence = S.fenceSync(0x9117, 0);
             glFlush();
             if (!fence) glFinish();
-            { std::lock_guard<std::mutex> l(S.m); S.slots[slot].busy = true; S.items.push_back(Item{slot, tex, fence, bw, bh, sw, sh, frame}); }
+            { std::lock_guard<std::mutex> l(S.m); S.slots[slot].busy = true; S.items.push_back(Item{slot, tex, fence, bw, bh, sw, sh, frame, uvs}); }
             S.cvItem.notify_one();
             const auto t0 = clk::now();
             {
@@ -1401,7 +1405,7 @@ void submit(float bw, float bh, int sw, int sh, uint32_t frame) {
     {
         std::lock_guard<std::mutex> l(S.m);
         s.busy = true;
-        S.items.push_back(Item{S.cur, s.tex, fence, bw, bh, sw, sh, frame});
+        S.items.push_back(Item{S.cur, s.tex, fence, bw, bh, sw, sh, frame, uvs});
     }
     S.cvItem.notify_one();
     S.cur = (S.cur + 1) % S.nSlots;
@@ -1597,6 +1601,7 @@ void IDirect3DDevice9GLES::initGL(const D3DPRESENT_PARAMETERS& params) {
 
     GLESCaps& caps = glesCaps();
     caps.npot = hasGLExtension("GL_OES_texture_npot") || hasGLExtension("GL_ARB_texture_non_power_of_two");
+    { const char* ver = reinterpret_cast<const char*>(glGetString(GL_VERSION)); int major = 0; if (ver && std::sscanf(ver, "OpenGL ES %d", &major) == 1) caps.es3 = major >= 3; }
     caps.depth24Stencil8 = hasGLExtension("GL_OES_packed_depth_stencil") || hasGLExtension("GL_EXT_packed_depth_stencil");
     caps.elementIndexUint = hasGLExtension("GL_OES_element_index_uint");
     caps.blendMinMax = hasGLExtension("GL_EXT_blend_minmax");
@@ -1897,7 +1902,7 @@ void submitOverlay(const std::vector<OverlayVertex>& verts, int fbW, int fbH, GL
     }
 
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-    glViewport(0, 0, fbW, fbH);
+    glViewport(0, 0, dynScaled(fbW, g_dynScale), dynScaled(fbH, g_dynScale));   // the share of the back buffer this frame shows
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_STENCIL_TEST);
     glDisable(GL_CULL_FACE);
@@ -1999,7 +2004,7 @@ void drawGuestCursor(int fbW, int fbH, GLuint fbo) {
         uploaded = rgba;
     }
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-    glViewport(0, 0, fbW, fbH);
+    glViewport(0, 0, dynScaled(fbW, g_dynScale), dynScaled(fbH, g_dynScale));   // the share of the back buffer this frame shows
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_STENCIL_TEST);
     glDisable(GL_CULL_FACE);
@@ -2029,8 +2034,12 @@ void drawGuestCursor(int fbW, int fbH, GLuint fbo) {
 //   line 2  frame time (average and worst of the half second), GPU time per frame (presenter waiting for it)
 //   line 3  CPU load (all cores) and temperature, GPU clock and temperature, RAM in use
 // The session statistics restart whenever the overlay is switched on.
+extern "C" int fo2PortChoice(int entry);   // guest_runtime.cpp: options menu choices (1 overlay, 2 its position, 4 dynamic resolution)
+extern "C" unsigned fo2FrameLimit();   // guest_runtime.cpp: the frame rate limit (0: none)
+extern "C" int fo2InRaceC();   // guest_runtime.cpp: the race physics ran in the last 300 ms
 std::atomic<bool> g_fpsOverlay{std::getenv("NFSU2_SHOW_FPS") && std::getenv("NFSU2_SHOW_FPS")[0] == '1'};
 std::atomic<uint32_t> g_fpsOverlaySession{1};
+std::atomic<bool> g_overlayHidden{false};   // the hotkey hid the overlay the options menu shows
 static long readSysLong(const char* path) {
     FILE* f = std::fopen(path, "r");
     if (!f) return -1;
@@ -2039,33 +2048,142 @@ static long readSysLong(const char* path) {
     std::fclose(f);
     return v;
 }
-void drawFpsCounter(int fbW, int fbH, GLuint fbo) {
-    using clk = std::chrono::steady_clock;
-    struct Stats {
-        clk::time_point windowStart, last, sessionStart;
-        int frames = 0;
-        uint64_t sessionFrames = 0;
-        double worstMs = 0, minFps = 1e9, maxFps = 0;
-        std::vector<float> history = std::vector<float>(1000, 0.f);   // frame times, ms
-        size_t historyPos = 0, historyCount = 0;
-        uint64_t cpuBusy = 0, cpuTotal = 0, gpuNs = 0;
-        uint32_t fpsColor = 0xFFFFFFFFu;
-        char line1[96] = "-- FPS", line2[96] = "", line3[112] = "";
+// Battery charge (0..100, -1: none) and whether it charges: the first power supply of type Battery in sysfs.
+static int readBattery(bool& charging) {
+    static std::string dir; static bool searched = false;
+    if (!searched) {
+        searched = true;
+        if (DIR* d = opendir("/sys/class/power_supply")) {
+            while (dirent* e = readdir(d)) {
+                if (e->d_name[0] == '.') continue;
+                const std::string p = std::string("/sys/class/power_supply/") + e->d_name;
+                char type[32] = "";
+                if (FILE* f = std::fopen((p + "/type").c_str(), "r")) { if (!std::fgets(type, sizeof type, f)) type[0] = 0; std::fclose(f); }
+                if (!std::strncmp(type, "Battery", 7)) { dir = p; break; }
+            }
+            closedir(d);
+        }
+    }
+    charging = false;
+    if (dir.empty()) return -1;
+    char status[32] = "";
+    if (FILE* f = std::fopen((dir + "/status").c_str(), "r")) { if (!std::fgets(status, sizeof status, f)) status[0] = 0; std::fclose(f); }
+    charging = !std::strncmp(status, "Charging", 8) || !std::strncmp(status, "Full", 4);
+    return static_cast<int>(readSysLong((dir + "/capacity").c_str()));
+}
+// ---- Performance overlay ----
+// level 1 minimal: FPS. 2 standard: FPS; CPU and GPU load and temperature; RAM use; battery. 3 full: all of it, plus
+// frame time, clocks, RAM in MB, FPS max / average / min / 1% low / 0.1% low, the time and a frame-time graph.
+// style 0 classic: one item per line from the top-left corner, coloured labels and shadowed text (an MSI Afterburner /
+// RivaTuner OSD); style 1 modern: a panel at the top centre, the FPS large, the rest as chips, a battery icon.
+// Readings refresh every half second; the session statistics restart when the overlay appears or play starts.
+static long readFirstLong(std::initializer_list<const char*> paths) {
+    for (const char* p : paths) { const long v = readSysLong(p); if (v >= 0) return v; }
+    return -1;
+}
+// GPU load in percent where the driver says it (devfreq "load" as "NN@freq", or a Mali utilisation file); -1 otherwise
+static int readGpuLoad() {   // the source the [NFSU2 GPU] line found (gpuProbe): devfreq or kbase load, or DRM fdinfo busy time
+    GpuLoad& g = gpuLoad();
+    if (g.kind == 2 || g.kind == 3) { std::string t; if (readSmall(g.path, t)) { const int v = std::atoi(t.c_str()); if (v >= 0 && v <= 100) return v; } return -1; }
+    if (g.kind == 1) {
+        static std::map<std::string, uint64_t> last; static auto t0 = std::chrono::steady_clock::now();
+        const auto ns = readEngines(g.fdinfos); const auto t1 = std::chrono::steady_clock::now();
+        uint64_t busy = 0; for (const auto& e : ns) { const auto it = last.find(e.first); if (it != last.end() && e.second >= it->second) busy = std::max(busy, e.second - it->second); }
+        const double span = std::chrono::duration<double, std::nano>(t1 - t0).count();
+        const bool first = last.empty(); last = ns; t0 = t1;
+        return first || span <= 0 ? -1 : std::min(100, static_cast<int>(100.0 * busy / span));
+    }
+    return -1;
+}
+static long readGpuMHz() {
+    GpuLoad& g = gpuLoad();
+    const long f = readSysLong(g.freqPath.empty() ? "/sys/class/devfreq/gpu/cur_freq" : g.freqPath.c_str());
+    return f < 0 ? -1 : f / 1000000;
+}
+struct OverlayStats {
+    std::chrono::steady_clock::time_point windowStart, last, sessionStart;
+    int frames = 0;
+    uint64_t sessionFrames = 0;
+    std::vector<float> history = std::vector<float>(3000, 0.f);   // frame times, ms (0.1% low needs a few thousand)
+    size_t historyPos = 0, historyCount = 0;
+    uint64_t cpuBusy = 0, cpuTotal = 0, gpuNs = 0;
+    double fps = 0, avg = 0, minFps = 0, maxFps = 0, low1 = 0, low01 = 0, frameMs = 0, gpuMs = 0;
+    int cpuPct = -1, gpuPct = -1, battery = -1;
+    long cpuTemp = -1, gpuTemp = -1, cpuMHz = -1, gpuMHz = -1, memUsedMB = 0, memTotalMB = 0;
+    bool charging = false, ready = false;
+    char clock[8] = "";
+};
+static uint32_t fpsColour(double fps) { return fps >= 45 ? 0x60FF60FFu : fps >= 28 ? 0xFFE040FFu : 0xFF5050FFu; }
+// text with a dark outline all round (and a drop below it), readable over any background
+static void overlayShadowText(std::vector<OverlayVertex>& v, float x, float y, const char* t, uint32_t rgba, float s) {
+    for (const auto& o : {std::pair<float, float>{-1, 0}, {1, 0}, {0, -1}, {0, 1}, {1, 1}})
+        overlayText(v, x + o.first, y + o.second, t, 0x000000D8u, s);
+    overlayText(v, x, y, t, rgba, s);
+}
+// a small degree sign (the font has none) at the top right of where it is drawn; returns its advance
+static float overlayDegree(std::vector<OverlayVertex>& v, float x, float y, uint32_t rgba, float s, bool shadow) {
+    const float d = 4.0f * s + 1.0f, t = std::max(1.5f, 1.5f * s);
+    auto ring = [&](float ox, float oy, uint32_t c) {
+        overlayQuad(v, ox, oy, ox + d, oy + t, c); overlayQuad(v, ox, oy + d - t, ox + d, oy + d, c);
+        overlayQuad(v, ox, oy, ox + t, oy + d, c); overlayQuad(v, ox + d - t, oy, ox + d, oy + d, c);
     };
-    static Stats st;
+    if (shadow) ring(x + 1 + 1, y + 2 + 1, 0x000000C0u);
+    ring(x + 1, y + 2, rgba);
+    return d + 2.0f;
+}
+// "62" then a degree sign then "C"
+static float overlayTemp(std::vector<OverlayVertex>& v, float x, float y, long c, uint32_t rgba, float s, bool shadow) {
+    char t[16];
+    std::snprintf(t, sizeof t, "%ld", c < 0 ? 0 : c);
+    if (c < 0) std::snprintf(t, sizeof t, "--");
+    shadow ? overlayShadowText(v, x, y, t, rgba, s) : overlayText(v, x, y, t, rgba, s);
+    float w = std::strlen(t) * 9.0f * s + 3.0f;   // a little space before the degree sign
+    w += overlayDegree(v, x + w, y, rgba, s, shadow);
+    shadow ? overlayShadowText(v, x + w, y, "C", rgba, s) : overlayText(v, x + w, y, "C", rgba, s);
+    return w + 9.0f * s;
+}
+static void overlayBattery(std::vector<OverlayVertex>& v, float x, float y, int pct, bool charging) {   // 16x8
+    const uint32_t frame = 0xE0E0E0FFu, fill = pct > 50 ? 0x60FF60FFu : pct > 20 ? 0xFFE040FFu : 0xFF5050FFu;
+    overlayQuad(v, x, y, x + 14, y + 1, frame); overlayQuad(v, x, y + 7, x + 14, y + 8, frame);
+    overlayQuad(v, x, y, x + 1, y + 8, frame); overlayQuad(v, x + 13, y, x + 14, y + 8, frame);
+    overlayQuad(v, x + 14, y + 2, x + 16, y + 6, frame);
+    const float w = 11.0f * std::max(0, std::min(100, pct)) / 100.0f;
+    if (w > 0) overlayQuad(v, x + 1.5f, y + 1.5f, x + 1.5f + w, y + 6.5f, charging ? 0x60C0FFFFu : fill);
+}
+static void overlayGraph(std::vector<OverlayVertex>& v, const OverlayStats& st, float x, float y, float w, float h) {
+    overlayQuad(v, x, y, x + w, y + h, 0x00000060u);
+    const float mid = y + h * (1.0f - 16.7f / 33.3f);
+    overlayQuad(v, x, mid, x + w, mid + 1.0f, 0xFFFFFF30u);
+    const int n = 120;
+    const float bw = w / n;
+    for (int i = 0; i < n && i < static_cast<int>(st.historyCount); ++i) {
+        const size_t at = (st.historyPos + st.history.size() - n + i) % st.history.size();
+        const float ms = st.history[at], bh = std::max(1.0f, std::min(1.0f, ms / 33.3f) * h);
+        const uint32_t c = ms < 17.5f ? 0x60FF60D0u : ms < 34.0f ? 0xFFE040D0u : 0xFF5050D0u;
+        overlayQuad(v, x + i * bw, y + h - bh, x + (i + 1) * bw - 0.3f, y + h, c);
+    }
+}
+void drawFpsCounter(int fbW, int fbH, GLuint fbo, int level, int style) {
+    using clk = std::chrono::steady_clock;
+    // size (options menu "Overlay size"): small, medium, large
+    const int sizeChoice = fo2PortChoice(6);
+    // classic: small 1.0, medium 1.11, large 1.22; modern: 0.82, 1.0, 1.22
+    // background opacity (options menu "Overlay background"): none, light, medium, dark
+    static constexpr uint32_t kBgAlpha[4] = {0x00, 0x55, 0x99, 0xDD};
+    const uint32_t bgAlpha = kBgAlpha[std::min(3, std::max(0, fo2PortChoice(7)))];
+    const float k = style == 0 ? (sizeChoice == 0 ? 1.0f : sizeChoice == 2 ? 1.22f : 1.11f) : (sizeChoice == 0 ? 0.82f : sizeChoice == 2 ? 1.22f : 1.0f);
+    static OverlayStats st;
     static uint32_t session = 0;
     static bool playing = false, loaded = true;
     const clk::time_point now = clk::now();
-    // Entering play after a loading screen (the game switches to its crosshair cursor; a frame over 250 ms
-    // while it was not up) starts a new session too: the loading would drag the minimum and the average
-    // down. Back from the inventory (no loading) the session goes on.
-    const bool crosshair = as2CursorIsCrosshair() != 0;
-    if (!crosshair && std::chrono::duration<double, std::milli>(now - st.last).count() > 250.0) loaded = true;
-    if (crosshair && !playing && loaded) { ++g_fpsOverlaySession; loaded = false; }
-    playing = crosshair;
-    if (session != g_fpsOverlaySession.load()) {   // switched on, or play started: a new session
+    // A race starting (its physics running) starts a new session: the loading and the menus would drag the figures down.
+    const bool racing = fo2InRaceC() != 0;
+    if (racing && !playing) ++g_fpsOverlaySession;
+    playing = racing;
+    (void)loaded;
+    if (session != g_fpsOverlaySession.load()) {
         session = g_fpsOverlaySession.load();
-        st = Stats{};
+        st = OverlayStats{};
         st.windowStart = st.last = st.sessionStart = now;
         st.gpuNs = presenter::S.gpuWaitTotalNs.load();
     }
@@ -2073,35 +2191,38 @@ void drawFpsCounter(int fbW, int fbH, GLuint fbo) {
     st.last = now;
     ++st.frames;
     ++st.sessionFrames;
-    st.worstMs = std::max(st.worstMs, frameMs);
+    if (frameMs < 500.0) {   // a loading screen's frame is not a frame of play: kept out of the lows and the graph
     st.history[st.historyPos] = static_cast<float>(frameMs);
     st.historyPos = (st.historyPos + 1) % st.history.size();
     st.historyCount = std::min(st.historyCount + 1, st.history.size());
+    }
     const double span = std::chrono::duration<double>(now - st.windowStart).count();
     if (span >= 0.5) {
-        const double fps = st.frames / span;
-        st.minFps = std::min(st.minFps, fps);
-        st.maxFps = std::max(st.maxFps, fps);
-        const double avg = st.sessionFrames / std::max(1e-3, std::chrono::duration<double>(now - st.sessionStart).count());
+        st.fps = st.frames / span;
+        st.frameMs = 1000.0 * span / st.frames;
+        st.minFps = st.ready ? std::min(st.minFps, st.fps) : st.fps;
+        st.maxFps = st.ready ? std::max(st.maxFps, st.fps) : st.fps;
+        st.ready = true;
+        st.avg = st.sessionFrames / std::max(1e-3, std::chrono::duration<double>(now - st.sessionStart).count());
+        // 1% / 0.1% low: the average FPS of the slowest 1% / 0.1% of the recent frames
         std::vector<float> sorted(st.history.begin(), st.history.begin() + st.historyCount);
-        const size_t worst = std::max<size_t>(1, sorted.size() / 100);
-        std::partial_sort(sorted.begin(), sorted.begin() + worst, sorted.end(), std::greater<float>());
-        double worstSum = 0;
-        for (size_t i = 0; i < worst; ++i) worstSum += sorted[i];
-        const double low1 = worstSum > 0 ? 1000.0 * worst / worstSum : 0;
-        st.fpsColor = fps >= 30 ? 0x60FF60FFu : fps >= 20 ? 0xFFE040FFu : 0xFF5050FFu;
-        std::snprintf(st.line1, sizeof st.line1, "%.0f FPS   avg %.0f  min %.0f  max %.0f  1%% %.0f", fps, avg, st.minFps, st.maxFps, low1);
+        std::sort(sorted.begin(), sorted.end(), std::greater<float>());
+        auto low = [&](double share) {
+            const size_t k = std::max<size_t>(1, static_cast<size_t>(sorted.size() * share));
+            double sum = 0;
+            for (size_t i = 0; i < k && i < sorted.size(); ++i) sum += sorted[i];
+            return sum > 0 ? 1000.0 * k / sum : 0.0;
+        };
+        st.low1 = low(0.01);
+        st.low01 = low(0.001);
         const uint64_t gpuNs = presenter::S.gpuWaitTotalNs.load();
-        const double gpuMs = (gpuNs - st.gpuNs) / 1e6 / st.frames;
+        st.gpuMs = (gpuNs - st.gpuNs) / 1e6 / st.frames;
         st.gpuNs = gpuNs;
-        std::snprintf(st.line2, sizeof st.line2, "%.1f ms  worst %.0f ms   GPU %.1f ms", 1000.0 * span / st.frames, st.worstMs, gpuMs);
-        // CPU load from /proc/stat (all cores), temperatures and GPU clock from sysfs, RAM from /proc/meminfo
-        int cpuPct = -1;
         if (FILE* f = std::fopen("/proc/stat", "r")) {
             unsigned long long u = 0, n = 0, s = 0, idle = 0, io = 0, irq = 0, sirq = 0, steal = 0;
             if (std::fscanf(f, "cpu %llu %llu %llu %llu %llu %llu %llu %llu", &u, &n, &s, &idle, &io, &irq, &sirq, &steal) == 8) {
                 const uint64_t busy = u + n + s + irq + sirq + steal, total = busy + idle + io;
-                if (st.cpuTotal && total > st.cpuTotal) cpuPct = static_cast<int>(100 * (busy - st.cpuBusy) / (total - st.cpuTotal));
+                if (st.cpuTotal && total > st.cpuTotal) st.cpuPct = static_cast<int>(100 * (busy - st.cpuBusy) / (total - st.cpuTotal));
                 st.cpuBusy = busy; st.cpuTotal = total;
             }
             std::fclose(f);
@@ -2115,25 +2236,201 @@ void drawFpsCounter(int fbW, int fbH, GLuint fbo) {
             }
             std::fclose(f);
         }
-        const long cpuT = readSysLong("/sys/class/thermal/thermal_zone0/temp"), gpuT = readSysLong("/sys/class/thermal/thermal_zone1/temp");
-        const long gpuHz = readSysLong("/sys/class/devfreq/gpu/cur_freq");
-        std::snprintf(st.line3, sizeof st.line3, "CPU %d%% %ldC   GPU %ldMHz %ldC   RAM %.1f/%.1fG",
-                      cpuPct < 0 ? 0 : cpuPct, cpuT / 1000, gpuHz / 1000000, gpuT / 1000,
-                      (memTotal - memAvail) / 1048576.0, memTotal / 1048576.0);
-        st.frames = 0; st.worstMs = 0; st.windowStart = now;
+        st.memTotalMB = memTotal / 1024; st.memUsedMB = (memTotal - memAvail) / 1024;
+        const long ct = readSysLong("/sys/class/thermal/thermal_zone0/temp"), gt = readSysLong("/sys/class/thermal/thermal_zone1/temp");
+        st.cpuTemp = ct < 0 ? -1 : ct / 1000; st.gpuTemp = gt < 0 ? -1 : gt / 1000;
+        const long cf = readFirstLong({"/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq", "/sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq"});
+        st.cpuMHz = cf < 0 ? -1 : cf / 1000;
+        st.gpuMHz = readGpuMHz();
+        st.gpuPct = readGpuLoad();
+        st.battery = readBattery(st.charging);
+        {const std::time_t t = std::time(nullptr); std::tm lt{}; localtime_r(&t, &lt); std::strftime(st.clock, sizeof st.clock, "%H:%M", &lt);}
+        st.frames = 0; st.windowStart = now;
     }
     const float virtW = 480.0f * static_cast<float>(fbW) / static_cast<float>(fbH);
-    std::vector<OverlayVertex> verts;
-    verts.reserve(1024);
-    const float w = std::max({overlayTextWidth(st.line1, 0.8f), overlayTextWidth(st.line2, 0.7f), overlayTextWidth(st.line3, 0.7f)}) + 6.0f;
-    const float x = std::floor((virtW - w) * 0.5f);
-    overlayQuad(verts, x, 2, x + w, 2 + 40, 0x000000B0u);
-    overlayText(verts, x + 4, 4, st.line1, st.fpsColor, 0.8f);
-    overlayText(verts, x + 4, 17, st.line2, 0xE0E0E0FFu, 0.7f);
-    overlayText(verts, x + 4, 29, st.line3, 0xA0D0FFFFu, 0.7f);
-    submitOverlay(verts, fbW, fbH, fbo, virtW);
+    std::vector<OverlayVertex> v;
+    v.reserve(4096);
+    const uint32_t white = 0xF0F0F0FFu, grey = 0xA8A8A8FFu, fc = fpsColour(st.fps);
+    const int memPct = st.memTotalMB ? static_cast<int>(100 * st.memUsedMB / st.memTotalMB) : 0;
+    char t[64];
+    if (style == 0) {
+        // classic OSD, compact: a monospaced grid (label, then fixed columns), so the values line up line to line. The FPS
+        // statistics follow the FPS on its line; the CPU's temperature, clock and time sit under its line in smaller type,
+        // the GPU keeps all of it on one line. Units in grey, on the same baseline as their figures.
+        const float s = 0.85f * k, cw = 9.0f * s, lh = 12.5f * k, x0 = 3.0f, ss = 0.68f * k;   // against the screen's corner
+        constexpr int cLabel = 0, c1 = 5, c2 = 11, c3 = 18, c4 = 26;   // columns, in characters of the main size
+        float y = 1.0f, right = 0.0f;
+        auto at = [&](int col) { return x0 + col * cw; };
+        auto put = [&](float x, const char* text, uint32_t c, float sc) {
+            overlayShadowText(v, x, y + 13.0f * (s - sc), text, c, sc);   // smaller type: down to the same baseline
+            const float end = x + std::strlen(text) * 9.0f * sc;
+            right = std::max(right, end + 2.0f * sc);
+            return end;
+        };
+        auto unit = [&](float x, const char* u, float sc) { return put(x + 2.0f, u, grey, sc); };
+        auto temp = [&](float x, long c, float sc) {   // the figure, a space, the degree sign, C
+            char n[8]; if (c < 0) std::snprintf(n, sizeof n, "--"); else std::snprintf(n, sizeof n, "%ld", c);
+            x = put(x, n, white, sc) + 3.0f;
+            x += overlayDegree(v, x, y + 13.0f * (s - sc), white, sc, true) - 1.0f;
+            return put(x, "C", grey, sc * 0.9f);
+        };
+        // FPS, then (full) min / average / max / 1% low in the smaller type
+        put(at(cLabel), "D3D9", 0xFFA040FFu, s);
+        std::snprintf(t, sizeof t, "%3.0f", st.fps); unit(put(at(c1), t, fc, s), "FPS", s * 0.8f);
+        if (level >= 3) {
+            float x = at(c2);
+            const struct { const char* name; double fps; } stats[] = {{"MIN", st.minFps}, {"AVG", st.avg}, {"MAX", st.maxFps}, {"1%", st.low1}};
+            for (const auto& r : stats) {
+                x = put(x, r.name, 0xFFE040FFu, ss) + 4.0f;
+                std::snprintf(t, sizeof t, "%.0f", r.fps); x = put(x, t, fpsColour(r.fps), ss) + 10.0f;
+            }
+        }
+        y += lh;
+        if (level >= 2) {
+            // CPU and GPU alike: the load on the label's line (the GPU's only where the driver reports it); temperature, clock
+            // and time per frame in smaller type under it, in the same sub-columns for both (on the label's line when
+            // there is no load to show). Standard: load and temperature only.
+            // the temperature right-aligned under the load's figure, so its degree sign sits under the % sign
+            const float tEnd = at(c1) + 3 * cw, mX = tEnd + 6 * 9.0f * ss, msX = mX + 9 * 9.0f * ss;
+            auto details = [&](long tc, long mhz, double ms) {
+                const int digits = tc < 0 ? 2 : static_cast<int>(std::to_string(tc).size());
+                temp(tEnd - digits * 9.0f * ss, tc, ss);
+                if (level >= 3) {
+                    if (mhz > 0) { std::snprintf(t, sizeof t, "%4ld", mhz); unit(put(mX, t, white, ss), "MHz", ss * 0.9f); }
+                    std::snprintf(t, sizeof t, "%4.1f", ms); unit(put(msX, t, white, ss), "ms", ss * 0.9f);
+                }
+            };
+            auto unitLine = [&](const char* name, uint32_t colour, int pct, long tc, long mhz, double ms) {
+                put(at(cLabel), name, colour, s);
+                if (pct >= 0) {
+                    std::snprintf(t, sizeof t, "%3d", pct); unit(put(at(c1), t, white, s), "%", s * 0.8f);
+                    y += lh;
+                    details(tc, mhz, ms);
+                    y += 10.5f * k;
+                } else {
+                    details(tc, mhz, ms);
+                    y += lh;
+                }
+            };
+            unitLine("CPU", 0x50C8FFFFu, std::max(0, st.cpuPct), st.cpuTemp, st.cpuMHz, st.frameMs);
+            unitLine("GPU", 0x70FF70FFu, st.gpuPct, st.gpuTemp, st.gpuMHz, st.gpuMs);
+            put(at(cLabel), "RAM", 0xFF80D8FFu, s);
+            std::snprintf(t, sizeof t, "%3d", memPct); unit(put(at(c1), t, white, s), "%", s * 0.8f);
+            if (level >= 3) { std::snprintf(t, sizeof t, "%ld/%ld", st.memUsedMB, st.memTotalMB); unit(put(at(c2), t, white, s), "MB", s * 0.8f); }
+            y += lh;
+            if (st.battery >= 0) {
+                put(at(cLabel), "BAT", 0xFFB070FFu, s);
+                std::snprintf(t, sizeof t, "%3d", st.battery); unit(put(at(c1), t, st.battery > 20 ? white : 0xFF5050FFu, s), "%", s * 0.8f);
+                y += lh;
+            }
+        }
+        if (level >= 4) {   // Extra: the frame-time graph
+            y += 1.0f;
+            overlayGraph(v, st, x0, y, std::max(right, at(c4 + 6)) - x0, 14.0f * k);
+            y += 15.0f * k;
+        }
+        // a faint panel behind it all (the game's own HUD sits in that corner too)
+        std::vector<OverlayVertex> bgv;
+        if (bgAlpha) overlayQuad(bgv, 0.0f, 0.0f, std::max(right, level >= 4 ? at(c4 + 6) : 0.0f) + 3.0f, y + 1.0f, bgAlpha);
+        v.insert(v.begin(), bgv.begin(), bgv.end());
+    } else {
+        // modern: a panel at the top centre. The first line is one size and one baseline: groups (label, value, temperature)
+        // with the same spaces inside each group and the same separators between them; measured first, then drawn centred.
+        const float s = 0.92f * k, pad = 7.0f * k, gin = 5.0f * k, gsep = 9.0f * k, cwm = 9.0f * s;
+        struct Seg { std::string text; uint32_t colour; int kind; };   // kind 0 text, 1 temperature (degrees C), 2 battery icon
+        std::vector<std::vector<Seg>> groups;
+        std::snprintf(t, sizeof t, "%.0f", st.fps);
+        groups.push_back({{t, fc, 0}, {"FPS", grey, 0}});
+        if (level >= 2) {
+            groups.push_back({{"CPU", 0x50C8FFFFu, 0}, {std::to_string(std::max(0, st.cpuPct)) + "%", white, 0}, {std::to_string(st.cpuTemp), grey, 1}});
+            std::vector<Seg> g{{"GPU", 0x70FF70FFu, 0}};
+            if (st.gpuPct >= 0) g.push_back({std::to_string(st.gpuPct) + "%", white, 0});
+            else if (st.gpuMHz > 0) g.push_back({std::to_string(st.gpuMHz) + " MHz", white, 0});
+            g.push_back({std::to_string(st.gpuTemp), grey, 1});
+            groups.push_back(g);
+            groups.push_back({{"RAM", 0xFF80D8FFu, 0}, {std::to_string(memPct) + "%", white, 0}});
+            if (st.battery >= 0) groups.push_back({{"", 0, 2}, {std::to_string(st.battery) + "%", white, 0}});
+        }
+        const float lineY0 = 0.0f;
+        // width of one segment, or draws it at (px, py)
+        auto seg = [&](const Seg& sg, bool draw, float px, float py) -> float {
+            if (sg.kind == 2) { if (draw) overlayBattery(v, px, py + 13.0f * s * 0.5f - 4.0f, st.battery, st.charging); return 17.0f; }
+            if (sg.kind == 1) {
+                if (sg.text == "-1") { if (draw) overlayText(v, px, py, "--", sg.colour, s); return 2 * cwm; }
+                const float n = sg.text.size() * cwm, d = 4.0f * s + 3.0f;
+                if (draw) { overlayText(v, px, py, sg.text.c_str(), sg.colour, s); overlayDegree(v, px + n + 2.0f, py, sg.colour, s, false); overlayText(v, px + n + 2.0f + d, py, "C", sg.colour, s); }
+                return n + 2.0f + d + cwm;
+            }
+            if (draw) overlayText(v, px, py, sg.text.c_str(), sg.colour, s);
+            return sg.text.size() * cwm;
+        };
+        auto layout = [&](bool draw, float px, float py) {
+            float x0 = px;
+            for (size_t gi = 0; gi < groups.size(); ++gi) {
+                if (gi) {
+                    if (draw) overlayQuad(v, px + gsep, py + 1.0f, px + gsep + 1.0f, py + 13.0f * s - 1.0f, 0xFFFFFF38u);
+                    px += 2 * gsep + 1.0f;
+                }
+                for (size_t si = 0; si < groups[gi].size(); ++si) {
+                    if (si) px += gin;
+                    px += seg(groups[gi][si], draw, px, py);
+                }
+            }
+            return px - x0;
+        };
+        const float rowW = layout(false, 0.0f, 0.0f);
+        char second[128] = "";
+        if (level >= 3)
+            std::snprintf(second, sizeof second, "MIN %.0f   AVG %.0f   MAX %.0f   1%% %.0f   0.1%% %.0f    %.1f ms",
+                          st.minFps, st.avg, st.maxFps, st.low1, st.low01, st.frameMs);
+        const float s2 = 0.85f * k, secondW = second[0] ? std::strlen(second) * 9.0f * s2 : 0.0f;
+        const float w = std::max(rowW, secondW) + 2 * pad, rowH = 13.0f * s;
+        const float h = pad + rowH + (level >= 3 ? 4.0f * k + 13.0f * s2 : 0.0f) + (level >= 4 ? 4.0f * k + 16.0f * k : 0.0f) + pad - 1.0f;
+        const float x = std::floor((virtW - w) * 0.5f), y = 0.0f;   // against the top of the screen
+        // rounded panel: the body, then the corners trimmed by narrower strips
+        // the panel: square against the top edge, its bottom corners rounded
+        const uint32_t bg = 0x0A0E1600u | bgAlpha;
+        if (bgAlpha) {
+            overlayQuad(v, x, y, x + w, y + h - 3, bg);
+            overlayQuad(v, x + 3, y + h - 3, x + w - 3, y + h, bg);
+            overlayQuad(v, x + 1, y + h - 3, x + 3, y + h - 1, bg); overlayQuad(v, x + w - 3, y + h - 3, x + w - 1, y + h - 1, bg);
+        }
+        const float cy = y + pad - 1.0f + lineY0;
+        layout(true, std::floor(x + (w - rowW) * 0.5f), cy);
+        if (level >= 3) {
+            const float sy = cy + rowH + 4.0f * k;
+            overlayText(v, std::floor(x + (w - secondW) * 0.5f), sy, second, 0xC8C8C8FFu, s2);
+            if (level >= 4) overlayGraph(v, st, x + pad, sy + 13.0f * s2 + 4.0f * k, w - 2 * pad, 16.0f * k);
+        }
+    }
+    submitOverlay(v, fbW, fbH, fbo, virtW);
 }
 }  // namespace
+
+// The hotkeys card: shown when PORT OPTIONS opens (guest_runtime.cpp, palette code 4608390), under its entries; the host
+// hides it at the next Back press (host/main.cpp), and it goes by itself after two minutes or once a race is on.
+std::atomic<bool> g_bindsCard{false};
+std::atomic<int64_t> g_bindsCardSince{0};
+void drawBindsCard(int fbW, int fbH, GLuint fbo) {
+    const float virtW = 480.0f * static_cast<float>(fbW) / static_cast<float>(fbH);
+    static const char* const rows[][2] = {
+        {"SELECT + START", "Quit (saves kept)"}, {"SELECT+R3 or L2+R2", "Full overlay on/off"},
+        {"SELECT + L1", "Swap A/B and X/Y"}, {"L1 + R2", "Screenshot"}, {"SELECT (held, in a race)", "Reset the car"}};
+    const float s = 0.8f, lh = 14.0f, pad = 9.0f, keyW = 26 * 9.0f * s, w = keyW + 21 * 9.0f * s + 2 * pad;
+    const float h = pad + 14.0f + 5 * lh + pad - 2.0f, x = std::floor((virtW - w) * 0.5f), y = 300.0f;
+    std::vector<OverlayVertex> v;
+    v.reserve(2048);
+    overlayQuad(v, x, y, x + w, y + h, 0x0A0E16E0u);
+    overlayQuad(v, x, y, x + w, y + 2, 0xFFB030FFu);
+    overlayText(v, x + pad, y + pad - 2, "HOTKEYS", 0xFFB030FFu, 0.8f);
+    float ry = y + pad + 14.0f;
+    for (const auto& r : rows) {
+        overlayText(v, x + pad, ry, r[0], 0x80D0FFFFu, s);
+        overlayText(v, x + pad + keyW, ry, r[1], 0xE8E8E8FFu, s);
+        ry += lh;
+    }
+    submitOverlay(v, fbW, fbH, fbo, virtW);
+}
 
 // Messages over the picture for the first seconds of the game (d3d9AddNotice): the port's version, an update found by the
 // launcher, the warning about an untested exe. Each has its colour and its time on screen, counted from the first frame.
@@ -2407,13 +2704,32 @@ STDMETHODIMP IDirect3DDevice9GLES::Present(const RECT* pSourceRect, const RECT* 
         for (bool& e : m_attribEnabled) e = false;
         m_fboDirty = true;
     }
-    if (g_fpsOverlay.load(std::memory_order_relaxed)) {
+    // the overlay: the level chosen in the options menu (PORT OPTIONS, "Overlay"), or the full one while the hotkey (Select + R3,
+    // L2 + R2) has it up, in the chosen style; a new level starts fresh statistics
+    const int overlaySetting = fo2PortChoice(1);
+    {static int lastSetting = -1; if (overlaySetting != lastSetting) { if (lastSetting >= 0) { g_overlayHidden = false; g_fpsOverlay = false; } lastSetting = overlaySetting; }}
+    const bool overlayBig = g_fpsOverlay.load(std::memory_order_relaxed);
+    if (overlayBig || (overlaySetting > 0 && !g_overlayHidden.load(std::memory_order_relaxed))) {
         const UINT w = m_presentParams.BackBufferWidth ? m_presentParams.BackBufferWidth : 640;
         const UINT h = m_presentParams.BackBufferHeight ? m_presentParams.BackBufferHeight : 480;
-        drawFpsCounter(static_cast<int>(w), static_cast<int>(h), overlayFbo);
+        const int level = overlayBig ? std::max(3, overlaySetting) : overlaySetting;
+        static int lastLevel = 0;
+        if (level != lastLevel) { ++g_fpsOverlaySession; lastLevel = level; }
+        drawFpsCounter(static_cast<int>(w), static_cast<int>(h), overlayFbo, level, fo2PortChoice(2));
         m_currentProgram = nullptr;
         for (bool& e : m_attribEnabled) e = false;
         m_fboDirty = true;
+    }
+    if (g_bindsCard.load(std::memory_order_relaxed)) {
+        if (nowMs() - g_bindsCardSince.load() > 120000 || fo2InRaceC()) g_bindsCard = false;
+        else {
+            const UINT w = m_presentParams.BackBufferWidth ? m_presentParams.BackBufferWidth : 640;
+            const UINT h = m_presentParams.BackBufferHeight ? m_presentParams.BackBufferHeight : 480;
+            drawBindsCard(static_cast<int>(w), static_cast<int>(h), overlayFbo);
+            m_currentProgram = nullptr;
+            for (bool& e : m_attribEnabled) e = false;
+            m_fboDirty = true;
+        }
     }
     if (g_noticeActive.load(std::memory_order_relaxed)) {
         const UINT w = m_presentParams.BackBufferWidth ? m_presentParams.BackBufferWidth : 640;
@@ -2477,7 +2793,31 @@ STDMETHODIMP IDirect3DDevice9GLES::Present(const RECT* pSourceRect, const RECT* 
             static const GLenum ds[2] = {GL_DEPTH_ATTACHMENT, GL_STENCIL_ATTACHMENT};
             GLD_CALLPTR(invalidateFramebufferFn(), GL_FRAMEBUFFER, 2, ds);
         }
-        presenter::submit(static_cast<float>(m_defaultBackBuffer->getWidth()), static_cast<float>(m_defaultBackBuffer->getHeight()), m_screenW, m_screenH, frame);
+        presenter::submit(static_cast<float>(m_defaultBackBuffer->getWidth()), static_cast<float>(m_defaultBackBuffer->getHeight()), m_screenW, m_screenH, frame, g_dynScale);
+        {   // dynamic resolution: the share for the next frame, from 20-frame windows. The GPU is the limit when the presenter
+            // waits for it most of the frame time while frames are late: 5% less (75% at least); with time to spare for
+            // three windows in a row, 5% more (up to 100%). Off (options menu): drawn whole.
+            static uint64_t gpu0 = 0; static auto t0 = std::chrono::steady_clock::now(); static int n = 0, calm = 0;
+            const float before = g_dynScale;
+            // Potato mode draws at 75% at all times (and dynamic resolution then has no room left above it)
+            const float topScale = fo2PortChoice(5) ? 0.75f : 1.0f;
+            if (fo2PortChoice(4) == 0 || topScale < 1.0f) g_dynScale = topScale;
+            else if (++n >= 20) {
+                const auto t1 = std::chrono::steady_clock::now();
+                const uint64_t gpu = presenter::S.gpuWaitTotalNs.load();
+                const double frameMs = std::chrono::duration<double, std::milli>(t1 - t0).count() / n, gpuMs = (gpu - gpu0) / 1e6 / n;
+                const unsigned cap = fo2FrameLimit();
+                const double budget = 1000.0 / (cap ? cap : 60);
+                if (gpu0 && frameMs > budget * 1.08 && gpuMs > budget * 0.35) { g_dynScale = std::max(0.75f, g_dynScale - 0.05f); calm = 0; }
+                else if (gpu0 && frameMs < budget * 1.04 && gpuMs < budget * 0.15) { if (++calm >= 3 && g_dynScale < 1.0f) { g_dynScale = std::min(1.0f, g_dynScale + 0.05f); calm = 0; } }
+                else calm = 0;
+                gpu0 = gpu; t0 = t1; n = 0;
+            }
+            if (g_dynScale != before) {
+                static int logged = 0;
+                if (logged++ < 200) std::printf("[FO2] dynamic resolution %.0f%%\n", g_dynScale * 100.0f);
+            }
+        }
         if (!m_keepFbo) {
             m_bbFbo = presenter::currentFbo();
             m_bbTex = presenter::currentTex();
@@ -2837,12 +3177,15 @@ STDMETHODIMP IDirect3DDevice9GLES::StretchRect(IDirect3DSurface9* pSourceSurface
                 const GLint sH = static_cast<GLint>(s->getHeight()), dH = static_cast<GLint>(d->getHeight());
                 const GLint sy0 = srcBack ? sH - sr.top : sr.top, sy1 = srcBack ? sH - sr.bottom : sr.bottom;
                 const GLint dy0 = dstBack ? dH - dr.top : dr.top, dy1 = dstBack ? dH - dr.bottom : dr.bottom;
+                // dynamic resolution: the back buffer's picture is its bottom-left g_dynScale share
+                const float ss = srcBack ? g_dynScale : 1.0f, dsc = dstBack ? g_dynScale : 1.0f;
                 const int8_t known = glsc::S().caps[glsc::capIndex(GL_SCISSOR_TEST)];
                 const GLboolean scissor = known >= 0 ? GLboolean(known) : glIsEnabled(GL_SCISSOR_TEST);
                 if (scissor) glDisable(GL_SCISSOR_TEST);
                 const bool scaled = sw != dw || sh != dh;
                 const GLenum filter = scaled && Filter == D3DTEXF_LINEAR ? GL_LINEAR : GL_NEAREST;
-                GLD_CALLPTR(blit, sr.left, sy0, sr.right, sy1, dr.left, dy0, dr.right, dy1, GL_COLOR_BUFFER_BIT, filter);
+                GLD_CALLPTR(blit, dynScaled(sr.left, ss), dynScaled(sy0, ss), dynScaled(sr.right, ss), dynScaled(sy1, ss),
+                            dynScaled(dr.left, dsc), dynScaled(dy0, dsc), dynScaled(dr.right, dsc), dynScaled(dy1, dsc), GL_COLOR_BUFFER_BIT, filter);
                 if (scissor) glEnable(GL_SCISSOR_TEST);
             }
             if (!srcBack) glFramebufferTexture2D(kRead, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
@@ -3013,7 +3356,7 @@ void IDirect3DDevice9GLES::presentBackBuffer() {
     static GLuint prog = 0;
     static GLint texLoc = -1;
     scaleBlit(m_bbTex, static_cast<float>(m_defaultBackBuffer->getWidth()), static_cast<float>(m_defaultBackBuffer->getHeight()),
-              m_screenW, m_screenH, prog, texLoc, g_d3d9PresentCount);
+              m_screenW, m_screenH, prog, texLoc, g_d3d9PresentCount, g_dynScale);
     glsc::invalidate();   // the scaler talks to the driver directly
     // The scaler used its own program, attributes and bindings: force the next draw to re-apply them.
     m_currentProgram = nullptr;
@@ -3111,15 +3454,27 @@ STDMETHODIMP IDirect3DDevice9GLES::GetDepthStencilSurface(IDirect3DSurface9** pp
     return D3D_OK;
 }
 
+// Dynamic resolution (options menu, fo2PortChoice(4)): the frame is drawn into the bottom-left g_dynScale share of the
+// back buffer (its viewports, scissors and clears scaled), which the presenter stretches to the screen. Present sets
+// the share for the next frame from how long the GPU made the last frames wait.
 void IDirect3DDevice9GLES::applyViewportAndScissor() {
     const D3DVIEWPORT9& vp = m_viewport;
     const GLint y = m_rtFlip ? static_cast<GLint>(vp.Y) : static_cast<GLint>(m_rtHeight) - static_cast<GLint>(vp.Y + vp.Height);
+    const float ds = m_currentRenderTarget == m_defaultBackBuffer ? g_dynScale : 1.0f;
+    if (ds != 1.0f) {
+        const GLint x0 = dynScaled(vp.X, ds), y0 = dynScaled(y, ds);
+        glViewport(x0, y0, dynScaled(vp.X + vp.Width, ds) - x0, dynScaled(y + vp.Height, ds) - y0);
+    } else
     glViewport(vp.X, y, vp.Width, vp.Height);
     glDepthRangef(vp.MinZ, vp.MaxZ);
     if (m_rs[D3DRS_SCISSORTESTENABLE]) {
         glEnable(GL_SCISSOR_TEST);
         const RECT& r = m_scissorRect;
         const GLint sy = m_rtFlip ? r.top : static_cast<GLint>(m_rtHeight) - r.bottom;
+        if (ds != 1.0f) {
+            const GLint x0 = dynScaled(r.left, ds), y0 = dynScaled(sy, ds);
+            glScissor(x0, y0, std::max<GLint>(0, dynScaled(r.right, ds) - x0), std::max<GLint>(0, dynScaled(sy + (r.bottom - r.top), ds) - y0));
+        } else
         glScissor(r.left, sy, std::max<LONG>(0, r.right - r.left), std::max<LONG>(0, r.bottom - r.top));
     } else {
         glDisable(GL_SCISSOR_TEST);
@@ -3195,6 +3550,9 @@ STDMETHODIMP IDirect3DDevice9GLES::Clear(DWORD Count, const D3DRECT* pRects, DWO
         } else {
             glEnable(GL_SCISSOR_TEST);
             const GLint y = m_rtFlip ? t : static_cast<GLint>(m_rtHeight) - b;
+            const float ds = m_currentRenderTarget == m_defaultBackBuffer ? g_dynScale : 1.0f;
+            if (ds != 1.0f) { const GLint x0 = dynScaled(l, ds), y0 = dynScaled(y, ds); glScissor(x0, y0, dynScaled(r, ds) - x0, dynScaled(y + (b - t), ds) - y0); }
+            else
             glScissor(l, y, r - l, b - t);
         }
         { glsc::DriverCpuTimer timer; glClear(mask); }
@@ -3898,6 +4256,12 @@ void IDirect3DDevice9GLES::applySamplerParams(int stage, IDirect3DBaseTexture9* 
     if (c.wrapT != wrapT) { glTexParameteri(t, GL_TEXTURE_WRAP_T, wrapT); c.wrapT = wrapT; }
     if (c.minF != glMin) { glTexParameteri(t, GL_TEXTURE_MIN_FILTER, glMin); c.minF = glMin; }
     if (c.magF != glMag) { glTexParameteri(t, GL_TEXTURE_MAG_FILTER, glMag); c.magF = glMag; }
+    // Potato mode (PORT OPTIONS): mipmapped textures are sampled from their second level, half the size (blurrier, lighter
+    // on the GPU's texture reads); the data uploaded is unchanged, so it switches at once.
+    if (glesCaps().es3) {
+        const float minLod = fo2PortChoice(5) && mipF != D3DTEXF_NONE ? 1.0f : 0.0f;
+        if (c.minLod != minLod) { glTexParameteri(t, 0x813A /* GL_TEXTURE_MIN_LOD */, static_cast<GLint>(minLod)); c.minLod = minLod; }   // (the i form: the GL thread records it)
+    }
 }
 
 void IDirect3DDevice9GLES::applyTextures(const ShaderVariant* psVariant, bool ffpPS, int ffpStages) {
@@ -4910,11 +5274,18 @@ STDMETHODIMP IDirect3DDevice9GLES::DrawIndexedPrimitiveUP(D3DPRIMITIVETYPE Primi
 void requestD3D9Screenshot() { d3d9_gles::g_screenshotRequest = true; }
 
 // R3 + Select (main.cpp): show/hide the frame counter. Returns the new state.
+extern "C" void d3d9ShowBindsCard(int on) {
+    if (on) d3d9_gles::g_bindsCardSince = nowMs();
+    d3d9_gles::g_bindsCard = on != 0;
+}
+// The hotkey (Select + R3, L2 + R2): whatever overlay is up goes; with none up, the full one comes.
 bool toggleD3D9FpsCounter() {
-    const bool on = !d3d9_gles::g_fpsOverlay.load();
+    const bool shown = d3d9_gles::g_fpsOverlay.load() || (d3d9_gles::fo2PortChoice(1) > 0 && !d3d9_gles::g_overlayHidden.load());
+    const bool on = !shown;
     d3d9_gles::g_fpsOverlay = on;
+    d3d9_gles::g_overlayHidden = !on;
     if (on) ++d3d9_gles::g_fpsOverlaySession;   // fresh statistics
-    std::printf("[NFSU2] Frame counter %s\n", on ? "on" : "off");
+    std::printf("[NFSU2] Full overlay %s (hotkey)\n", on ? "on" : "off");
     return on;
 }
 // Bridge (d3d9_render_thread.inc): a DXT level decoded by a worker thread, uploaded without LockRect/UnlockRect.

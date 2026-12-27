@@ -16,6 +16,8 @@ bool fo2InRace();   // FlatOut 2's physics stepped in the last 300 ms (config/ho
 // (triggers), Rx, Ry, Rz in -1..1; buttons A B X Y LB RB Back Start LS RS as bits.
 void setGuestPad(const float axes[6],uint32_t buttons,int hatX,int hatY);
 void setGuestPadConnected(bool connected);
+void setGuestPadRumble(bool supported);
+uint16_t guestRumbleLevel();
 // True while the game has the joystick acquired (then the pad stops emulating keys).
 bool guestGamepadInUse();
 // Launcher option; only before the guest boots.

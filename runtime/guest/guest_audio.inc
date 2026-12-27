@@ -84,6 +84,20 @@ static SDL_AudioDeviceID s_sdlAudioDevice = 0;
 static void sdlAudioCallback(void*, Uint8* stream, int len) {
     unsigned frames = unsigned(len / (sizeof(float) * 2));
     soundMixer.render(reinterpret_cast<float*>(stream), frames);
+    // Output stage (FO2_AUDIO_GAIN, default 1): FMOD mixes to full scale (peaks near 1.0), which some systems' output
+    // (ZyperOS on the GKD Pixel II) render as crackle. A gain below 1 leaves headroom, and above 0.75 of full scale a
+    // soft knee rounds the peaks off instead of letting them hit the limit (the launcher sets 0.8 under ZyperOS).
+    static const float gain = [] { const char* e = std::getenv("FO2_AUDIO_GAIN"); const float g = e ? float(std::atof(e)) : 1.f; return g > 0.05f && g <= 1.f ? g : 1.f; }();
+    if (gain < 1.f) {
+        constexpr float knee = 0.75f;
+        float* o = reinterpret_cast<float*>(stream);
+        for (unsigned i = 0; i < frames * 2; ++i) {
+            float x = o[i] * gain;
+            const float a = std::fabs(x);
+            if (a > knee) x = std::copysign(knee + (1.f - knee) * std::tanh((a - knee) / (1.f - knee)), x);
+            o[i] = x;
+        }
+    }
     // Every ~2 s: the output's peak and the voices playing (is the game's sound silence, or not there?)
     static unsigned rendered = 0; static float peak = 0;
     const float* out = reinterpret_cast<const float*>(stream);

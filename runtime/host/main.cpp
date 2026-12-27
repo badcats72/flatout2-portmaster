@@ -35,6 +35,7 @@ extern "C" int __llvm_profile_write_file(void) __attribute__((weak));  // clang 
 extern uint32_t g_nfsScreenRotation;  // d3d9_gles.cpp
 bool toggleD3D9FpsCounter();          // d3d9_gles.cpp
 void requestD3D9Screenshot();         // d3d9_gles.cpp
+extern "C" void d3d9ShowBindsCard(int on);   // d3d9_gles.cpp: the hotkeys card of PORT OPTIONS
 
 namespace {
 
@@ -111,6 +112,23 @@ static void preparePadMapping(int index) {
     if (mapping) SDL_free(mapping);
 }
 
+static bool g_padRumble = false;   // the controller in use has a rumble motor
+extern "C" float fo2VibrationScale();   // guest_runtime.cpp: options menu "Vibration" (0 = off)
+// Sends the strength of the game's force feedback effects to the motor: on a change at once, and again every 100 ms while
+// it lasts (each request runs 250 ms, so a stalled game cannot leave the pad buzzing).
+static void serviceRumble(SDL_GameController* c) {
+    static uint16_t last = 0; static auto sent = std::chrono::steady_clock::now();
+    if (!c || !g_padRumble) return;
+    const auto now = std::chrono::steady_clock::now();
+    const uint16_t level = static_cast<uint16_t>(std::min(65535.f, guestRumbleLevel() * fo2VibrationScale()));
+    // small changes (a jolt fading) wait for the 30 ms refresh; a new jolt, a stop or 100 ms of the same go at once
+    const int diff = std::abs(int(level) - int(last));
+    const auto since = now - sent;
+    if (level == last ? (!level || since < std::chrono::milliseconds(100)) : (level && last && diff < 6000 && since < std::chrono::milliseconds(30))) return;
+    SDL_GameControllerRumble(c, level, level, level ? 250 : 0);
+    last = level; sent = now;
+}
+
 static SDL_GameController* openPad(int index) {
     preparePadMapping(index);
     if (!SDL_IsGameController(index)) return nullptr;
@@ -119,6 +137,11 @@ static SDL_GameController* openPad(int index) {
         std::printf("Connected GameController: %s\n", SDL_GameControllerName(c));
         if (char* m = SDL_GameControllerMapping(c)) { std::printf("[NFSU2 PAD] active mapping: %s\n", m); SDL_free(m); }
         setGuestPadConnected(true);
+        // Rumble (force feedback for the game): a zero-strength request fails on a controller without a motor.
+        // FO2_RUMBLE=0 leaves it off.
+        static const bool rumbleOff = [] { const char* e = std::getenv("FO2_RUMBLE"); return e && e[0] == '0'; }();
+        g_padRumble = !rumbleOff && SDL_GameControllerRumble(c, 0, 0, 0) == 0;
+        setGuestPadRumble(g_padRumble);
     }
     return c;
 }
@@ -887,6 +910,7 @@ int main(int argc, char** argv) {
                         const char* n = SDL_GameControllerGetStringForButton(static_cast<SDL_GameControllerButton>(event.cbutton.button));
                         std::printf("[NFSU2 PAD] %s\n", n ? n : "?");
                     }
+                    if (down && event.cbutton.button == SDL_CONTROLLER_BUTTON_B) d3d9ShowBindsCard(0);   // Back: the hotkeys card goes
                     // R3 released after Select + R3: nothing for the keyboard to do.
                     if (!down && event.cbutton.button == SDL_CONTROLLER_BUTTON_RIGHTSTICK && g_select.combo) break;
                     if (selectHandleButton(event.cbutton.button, down)) break;
@@ -1016,6 +1040,7 @@ int main(int argc, char** argv) {
         vkbdFlushPending(false);
         selectTick();
         if (g_quitByCombo) g_running = false;
+        serviceRumble(controller);
         // Race <-> menu: the held buttons now mean other keys (sdl_gamepad.h).
         const bool modeChanged = g_gamepad.refresh(fo2InRace(), padSetKey);
         if (g_gamepad.tickDpad() || modeChanged) publishGamepad();

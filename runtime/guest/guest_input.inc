@@ -92,6 +92,107 @@ uint32_t createInputObject(uint32_t kind){
     for(uint32_t slot=0;slot<32;++slot)write32(table+slot*4,inputMethodBase+kind*0x1000+slot*16);
     write32(object,table);inputObjects.emplace(object,InputObject{kind,table});return object;
 }
+// ---- Force feedback (kind 5: IDirectInputEffect) ----
+// The pad reports force feedback only when the host's controller can rumble (setGuestPadRumble). The game's effects are
+// kept here (type, magnitude, gain, duration); guestRumbleLevel() turns the ones playing into one rumble strength, which
+// the host sends to the controller (SDL_GameControllerRumble). A rumble motor cannot push a wheel: forces become a
+// vibration of their strength. FO2_FF_TRACE=1 logs what the game creates and plays.
+std::atomic<bool> inputPadRumble{false};
+struct FfEffect {uint32_t type=0,guid1=0;int32_t magnitude=0;uint32_t gain=10000,duration=0xffffffffu,period=0;bool playing=false;
+    std::chrono::steady_clock::time_point start{};uint32_t iterations=1;
+    // constant forces: a sudden change (a crash, a landing, a hit) is felt as a jolt that fades in about 120 ms
+    int32_t previous=0;float jolt=0;std::chrono::steady_clock::time_point joltAt{};};
+std::map<uint32_t,FfEffect> ffEffects;   // by effect object
+uint32_t ffDeviceGain=10000;bool ffPaused=false,ffActuatorsOff=false;
+constexpr uint32_t ffGuidTail[3]={0x11d08e33u,0xa000d09au,0x356ea0c9u};   // 8E33-11D0-9AD0-00A0C9A06E35
+// GUID_ConstantForce .. GUID_CustomForce: 13541C20 + n
+uint32_t ffTypeOf(uint32_t data1){
+    if(data1<0x13541c20u||data1>0x13541c2bu)return 0;
+    const uint32_t n=data1-0x13541c20u;
+    return n==0?1:n==1?2:n<=6?3:n<=10?4:5;   // constant, ramp, periodic, condition, custom
+}
+bool ffGuidAt(uint32_t address,uint32_t& data1){
+    if(!address)return false;
+    uint32_t g[4];std::memcpy(g,ptr(address,16),16);
+    if(g[1]!=ffGuidTail[0]||g[2]!=ffGuidTail[1]||g[3]!=ffGuidTail[2]||!ffTypeOf(g[0]))return false;
+    data1=g[0];return true;
+}
+void ffWriteGuid(uint32_t address,uint32_t data1){uint32_t g[4]={data1,ffGuidTail[0],ffGuidTail[1],ffGuidTail[2]};std::memcpy(ptr(address,16),g,16);}
+// DIEFFECT: dwSize 0, dwFlags 4, dwDuration 8, dwSamplePeriod 12, dwGain 16, dwTriggerButton 20, dwTriggerRepeatInterval 24,
+// cAxes 28, rgdwAxes 32, rglDirection 36, lpEnvelope 40, cbTypeSpecificParams 44, lpvTypeSpecificParams 48
+void ffSetParameters(FfEffect& e,uint32_t eff,uint32_t flags){
+    if(!eff)return;
+    if(flags&0x1)e.duration=read32(eff+8);
+    if(flags&0x4)e.gain=std::min(read32(eff+16),10000u);
+    if(flags&0x100){
+        const uint32_t size=read32(eff+44),p=read32(eff+48);
+        if(p&&size){
+            if(e.type==1&&size>=4){
+                const int32_t m=std::min(std::abs(static_cast<int32_t>(read32(p))),10000);
+                const int32_t delta=std::abs(m-e.previous);
+                if(delta>600){
+                    const auto now=std::chrono::steady_clock::now();
+                    const float left=e.jolt*std::exp(-std::chrono::duration<float,std::milli>(now-e.joltAt).count()/120.f);
+                    e.jolt=std::max(left,std::min(10000.f,delta*1.2f));e.joltAt=now;
+                }
+                e.previous=m;e.magnitude=m;
+            }
+            else if(e.type==2&&size>=8)e.magnitude=std::max(std::abs(static_cast<int32_t>(read32(p))),std::abs(static_cast<int32_t>(read32(p+4))));
+            else if(e.type==3&&size>=16){e.magnitude=static_cast<int32_t>(std::min(read32(p),10000u));e.period=read32(p+12);}
+            else if(e.type==4)e.magnitude=0;   // spring, damper...: centring forces, nothing to feel on a rumble motor
+        }
+    }
+    e.magnitude=std::min(e.magnitude,10000);
+}
+// 0..65535: the effects playing now, at their gains and the device's
+uint16_t ffLevelLocked(){
+    if(ffPaused||ffActuatorsOff)return 0;
+    const auto now=std::chrono::steady_clock::now();
+    int64_t sum=0;
+    for(auto& item:ffEffects){
+        FfEffect& e=item.second;
+        if(!e.playing)continue;
+        if(e.duration!=0xffffffffu&&e.iterations!=0xffffffffu){
+            const auto elapsed=std::chrono::duration_cast<std::chrono::microseconds>(now-e.start).count();
+            if(elapsed>=int64_t(e.duration)*int64_t(e.iterations)){e.playing=false;continue;}
+        }
+        // constant forces: a faint share of the steady force (the wheel's load) and the fading jolts; others at their strength
+        int64_t strength=e.magnitude;
+        if(e.type==1)strength=int64_t(e.magnitude*0.12f+e.jolt*std::exp(-std::chrono::duration<float,std::milli>(now-e.joltAt).count()/120.f));
+        sum+=strength*e.gain/10000;
+    }
+    sum=std::min<int64_t>(sum,10000)*ffDeviceGain/10000;
+    return uint16_t(sum*65535/10000);
+}
+void ffTrace(const char* what,uint32_t self,const FfEffect& e){
+    static const bool trace=std::getenv("FO2_FF_TRACE")!=nullptr;
+    if(trace)NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"FO2","[FO2 FF] %s %08x type %u (guid %08x) magnitude %d gain %u duration %u period %u",what,self,e.type,e.guid1,e.magnitude,e.gain,e.duration,e.period);
+}
+// IDirectInputEffect: 0 QueryInterface, 1 AddRef, 2 Release, 3 Initialize, 4 GetEffectGuid, 5 GetParameters,
+// 6 SetParameters, 7 Start, 8 Stop, 9 GetEffectStatus, 10 Download, 11 Unload, 12 Escape
+void ffEffectMethod(uint32_t self,InputObject& object,uint32_t method){
+    std::lock_guard<std::mutex> lock(inputMutex);
+    FfEffect& e=ffEffects[self];
+    switch(method){
+    case 3:ret(0,4);return;
+    case 4:if(arg(1))ffWriteGuid(arg(1),e.guid1);ret(0,2);return;
+    case 5:{const uint32_t eff=arg(1),flags=arg(2);
+        if(eff){if(flags&0x1)write32(eff+8,e.duration);if(flags&0x4)write32(eff+16,e.gain);}
+        ret(0,3);return;}
+    case 6:{const uint32_t flags=arg(2);ffSetParameters(e,arg(1),flags);
+        if(flags&0x20000000u){e.playing=true;e.start=std::chrono::steady_clock::now();e.iterations=1;}
+        ffTrace(flags&0x20000000u?"set+start":"set",self,e);ret(0,3);return;}
+    case 7:{const uint32_t iterations=arg(1),flags=arg(2);
+        if(flags&1)for(auto& other:ffEffects)if(other.first!=self)other.second.playing=false;   // DIES_SOLO
+        e.playing=true;e.start=std::chrono::steady_clock::now();e.iterations=iterations?iterations:1;ffTrace("start",self,e);ret(0,3);return;}
+    case 8:e.playing=false;ffTrace("stop",self,e);ret(0,1);return;
+    case 9:if(arg(1))write32(arg(1),e.playing?1u:0u);ret(0,2);return;
+    case 10:ret(0,1);return;
+    case 11:e.playing=false;ret(0,1);return;
+    case 12:ret(0x80004001,2);return;
+    }
+    (void)object;ret(0x80004001,1);
+}
 void inputDeviceInstance(uint32_t address,uint32_t kind,uint32_t bytes){
     std::memset(ptr(address,bytes),0,bytes);write32(address,bytes);
     if(kind==4){
@@ -162,18 +263,22 @@ bool joystickMethod(InputObject& object,uint32_t self,uint32_t method){
     auto fillObject=[&](uint32_t output,const PadObject& entry){
         uint32_t bytes=read32(output);std::memset(ptr(output+4,bytes-4),0,bytes-4);
         auto guid=directInputGuid(entry.guidData1);std::memcpy(ptr(output+4,16),guid.data(),16);
-        write32(output+20,entry.offset);write32(output+24,entry.type);write32(output+28,entry.flags);
+        const bool actuator=inputPadRumble.load(std::memory_order_relaxed)&&entry.offset<8;   // X and Y: force feedback actuators
+        write32(output+20,entry.offset);write32(output+24,entry.type|(actuator?0x01000000u:0u));write32(output+28,entry.flags|(actuator?1u:0u));
         std::memcpy(ptr(output+32,std::strlen(entry.name)+1),entry.name,std::strlen(entry.name)+1);
     };
     switch(method){
     case 3:{uint32_t output=arg(1);if(!output||read32(output)!=44){ret(diInvalid,2);return true;}
         std::memset(ptr(output+4,40),0,40);write32(output+4,1);write32(output+8,0x10215);
-        write32(output+12,6);write32(output+16,padButtonCount);write32(output+20,1);ret(0,2);return true;}
+        write32(output+12,6);write32(output+16,padButtonCount);write32(output+20,1);
+        if(inputPadRumble.load(std::memory_order_relaxed)){write32(output+4,0x101);write32(output+24,10000);write32(output+28,10000);write32(output+40,1);}   // DIDC_FORCEFEEDBACK
+        ret(0,2);return true;}
     case 4:{uint32_t callback=arg(1),context=arg(2),flags=arg(3);if(!callback){ret(diInvalid,4);return true;}
         uint32_t instance=allocate(316);
         try{for(auto& entry:padObjects){
             uint32_t category=flags&0x1f;
             if(category&&!(entry.type&category))continue;
+            if((flags&0x01000000u)&&!(inputPadRumble.load(std::memory_order_relaxed)&&entry.offset<8))continue;   // DIDFT_FFACTUATOR
             write32(instance,316);fillObject(instance,entry);
             if(!callGuest(callback,{instance,context}))break;
         }}catch(...){heaps->free(GuestHeaps::process,instance);throw;}
@@ -187,6 +292,9 @@ bool joystickMethod(InputObject& object,uint32_t self,uint32_t method){
             else write32(header+16,object.bufferSize);ret(0,3);return true;}
         if(property==2){if(size!=20){ret(diInvalid,3);return true;}if(method==5)write32(header+16,0);ret(method==6&&read32(header+16)?0x80004001:0,3);return true;}
         if(property==9){if(size!=20){ret(diInvalid,3);return true;}if(method==5)write32(header+16,0);ret(0,3);return true;}
+        if(property==7){if(size!=20){ret(diInvalid,3);return true;}   // DIPROP_FFGAIN
+            std::lock_guard<std::mutex> lock(inputMutex);if(method==6)ffDeviceGain=std::min(read32(header+16),10000u);else write32(header+16,ffDeviceGain);ret(0,3);return true;}
+        if(property==8&&method==5){if(size!=20){ret(diInvalid,3);return true;}write32(header+16,0);ret(0,3);return true;}   // DIPROP_FFLOAD
         if(property!=4&&property!=5&&property!=6){ret(0x80004001,3);return true;}
         if(size!=(property==4?24u:20u)){ret(diInvalid,3);return true;}
         std::vector<unsigned> axes;
@@ -268,11 +376,49 @@ bool joystickMethod(InputObject& object,uint32_t self,uint32_t method){
         if(!output||(read32(output)!=316&&read32(output)!=280)){ret(diInvalid,4);return true;}
         int found=objectFor(how,objectId);if(found<0){ret(0x80070002,4);return true;}
         fillObject(output,padObjects[found]);ret(0,4);return true;}
-    case 19:ret(0,4);return true;   // EnumEffects: no force feedback
+    case 19:{   // EnumEffects(callback, context, type)
+        const uint32_t callback=arg(1),context=arg(2),want=arg(3)&0xff;
+        if(!callback){ret(diInvalid,4);return true;}
+        if(!inputPadRumble.load(std::memory_order_relaxed)){ret(0,4);return true;}
+        static const char* const names[]={"Constant","Ramp","Square","Sine","Triangle","Sawtooth Up","Sawtooth Down","Spring","Damper","Inertia","Friction"};
+        const uint32_t info=allocate(292);
+        try{for(uint32_t n=0;n<11;++n){
+            const uint32_t data1=0x13541c20u+n,type=ffTypeOf(data1);
+            if(want&&want!=type)continue;
+            std::memset(ptr(info,292),0,292);write32(info,292);ffWriteGuid(info+4,data1);
+            write32(info+20,type|(type<=3?0x8600u:0x7800u));write32(info+24,0x3ff);write32(info+28,0x3ff);
+            std::memcpy(ptr(info+32,std::strlen(names[n])+1),names[n],std::strlen(names[n])+1);
+            if(!callGuest(callback,{info,context}))break;
+        }}catch(...){heaps->free(GuestHeaps::process,info);throw;}
+        heaps->free(GuestHeaps::process,info);ret(0,4);return true;}
+    case 18:{   // CreateEffect(guid, effect, out, outer)
+        const uint32_t out=arg(3);uint32_t data1=0;
+        if(!out){ret(0x80004003,5);return true;}write32(out,0);
+        if(!inputPadRumble.load(std::memory_order_relaxed)){ret(0x80040110,5);return true;}   // DIERR_DEVICENOTREG
+        if(!ffGuidAt(arg(1),data1)){ret(diInvalid,5);return true;}
+        const uint32_t effect=createInputObject(5);
+        {std::lock_guard<std::mutex> lock(inputMutex);FfEffect& e=ffEffects[effect];e.guid1=data1;e.type=ffTypeOf(data1);ffSetParameters(e,arg(2),0x3ff);ffTrace("create",effect,e);}
+        write32(out,effect);ret(0,5);return true;}
+    case 20:{   // GetEffectInfo(info, guid)
+        const uint32_t info=arg(1);uint32_t data1=0;
+        if(!info||!ffGuidAt(arg(2),data1)){ret(diInvalid,3);return true;}
+        const uint32_t type=ffTypeOf(data1);std::memset(ptr(info+4,288),0,288);ffWriteGuid(info+4,data1);
+        write32(info+20,type|(type<=3?0x8600u:0x7800u));write32(info+24,0x3ff);write32(info+28,0x3ff);ret(0,3);return true;}
+    case 21:if(arg(1)){std::lock_guard<std::mutex> lock(inputMutex);uint32_t s=0x40u|(ffActuatorsOff?0x20u:0x10u)|(ffPaused?0x4u:0u);bool any=false;for(auto& e:ffEffects)if(e.second.playing)any=true;s|=any?0u:0x2u;if(ffEffects.empty())s|=1u;write32(arg(1),s);}ret(0,2);return true;   // GetForceFeedbackState
+    case 22:{std::lock_guard<std::mutex> lock(inputMutex);const uint32_t c=arg(1);   // SendForceFeedbackCommand
+        if(c&3)for(auto& e:ffEffects)e.second.playing=false;
+        if(c&4)ffPaused=true;if(c&8)ffPaused=false;if(c&0x10)ffActuatorsOff=false;if(c&0x20)ffActuatorsOff=true;
+        if(c&1){ffPaused=false;}
+        ret(0,2);return true;}
+    case 23:{   // EnumCreatedEffectObjects(callback, context, flags)
+        const uint32_t callback=arg(1),context=arg(2);if(!callback){ret(diInvalid,4);return true;}
+        std::vector<uint32_t> list;{std::lock_guard<std::mutex> lock(inputMutex);for(auto& e:ffEffects)list.push_back(e.first);}
+        for(uint32_t effect:list)if(!callGuest(callback,{effect,context}))break;
+        ret(0,4);return true;}
     case 25:ret(object.acquired?0:diNotAcquired,1);return true;
     case 29:ret(0x80004001,4);return true;
     case 30:ret(0x80004001,4);return true;
-    case 16:case 17:case 18:case 20:case 21:case 22:case 23:case 24:case 26:case 27:case 28:case 31:{
+    case 16:case 17:case 24:case 26:case 27:case 28:case 31:{
         // Argument counts including `this`, for the stdcall cleanup.
         static constexpr uint32_t args[32]={0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,3,4,5,0,3,2,2,4,2,0,5,5,5,0,0,2};
         ret(0x80004001,args[method]);return true;}
@@ -370,7 +516,9 @@ void inputDispatch(){
     }
     if(method==1){ret(++object.references,1);return;}
     if(method==2){uint32_t refs=--object.references;if(!refs){if(kind==4&&object.acquired)--inputPadAcquired;
+        if(kind==5){std::lock_guard<std::mutex> lock(inputMutex);ffEffects.erase(self);}
         heaps->free(GuestHeaps::process,object.table);heaps->free(GuestHeaps::process,self);inputObjects.erase(found);}ret(refs,1);return;}
+    if(kind==5){ffEffectMethod(self,object,method);return;}
     if(kind==1){
         switch(method){
         case 3:{uint32_t output=arg(2);if(!output){ret(0x80004003,4);return;}write32(output,0);

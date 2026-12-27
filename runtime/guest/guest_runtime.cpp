@@ -99,6 +99,7 @@ namespace {
 std::atomic<uint32_t> displayWidth{1280},displayHeight{720};
 std::atomic<uint32_t> renderWidth{0},renderHeight{0};
 std::atomic<unsigned> frameLimit{0};
+extern "C" unsigned fo2FrameLimit(){return frameLimit.load(std::memory_order_relaxed);}
 std::string hex(uint32_t va) {
     std::ostringstream out; out << "0x" << std::hex << std::setw(8) << std::setfill('0') << va;
     return out.str();
@@ -542,9 +543,15 @@ void guestFrameLog();void guestFramePresented();   // guest_kernel.inc
 extern "C" void fo2Autosteer();   // FO2_AUTOSTEER (tests), below (C name: this is inside a namespace)
 extern "C" void fo2MusicFilesFree(uint32_t address,uint32_t capacity);   // the music on files, below (C name: namespaces)
 extern "C" void fo2FxStatsFrame();   // FO2_FX_STATS (diagnostics), below
+#if defined(FO2_CALL_STATS)   // diagnostics builds: D3D9 calls per method and path, every 300 frames
+extern "C" uint64_t g_shortcutCalls[128],g_refCalls[16],g_genericCalls[4096];
+extern "C" void fo2CallStatsFrame();
+#else
+inline void fo2CallStatsFrame(){}
+#endif
 void d3dDispatch(){uint32_t args[32];std::memcpy(args,ptr(g_esp+4,48),48);uint32_t count=0;uint32_t token=d3dToken;
     // Every Present lands here (d3dDispatchFromCallVa too): the game clock's frame boundary (guest_kernel.inc).
-    if(token==0x7e002110u){guestFrameLog();guestFramePresented();fo2Autosteer();fo2FxStatsFrame();}
+    if(token==0x7e002110u){guestFrameLog();guestFramePresented();fo2Autosteer();fo2FxStatsFrame();fo2CallStatsFrame();}
     if(__builtin_expect(nfs_fx_cap_depth!=0,0))nfs_fx_capture(token,nullptr,0,0);  // effect state memo: not replayable
     // Fast path: a queued (or filtered) call other than Present returns straight away.
     if(parallelGuest&&token!=0x7e002110u){uint32_t result;
@@ -1525,7 +1532,7 @@ extern "C" recomp_func_t recomp_lookup_import(uint32_t va) {
 recomp_func_t lookupImportLocked(uint32_t va) {
     checkGuestProgress();
     if(va>=soundMethodBase+0x1000&&va<soundMethodBase+0x3000&&!(va%16)){soundToken=va;return soundDispatch;}
-    if(va>=inputMethodBase+0x1000&&va<inputMethodBase+0x5000&&!(va%16)){inputToken=va;return inputDispatch;}  // kinds 1-4: DirectInput, keyboard, mouse, gamepad
+    if(va>=inputMethodBase+0x1000&&va<inputMethodBase+0x6000&&!(va%16)){inputToken=va;return inputDispatch;}  // kinds 1-5: DirectInput, keyboard, mouse, gamepad, effects
 #if defined(__ANDROID__) || defined(NFS_D3D9_BACKEND)
     if(va>=0x7e001000u&&va<0x7e010000u&&!(va%16)){d3dToken=va;return d3dDispatch;}
 #endif
@@ -2071,8 +2078,10 @@ static bool fo2MenuEntryShown() {   // only where it changes something: widescre
 // default: the cars take turns, so each frame draws half of them) or not at all (2). Read by the render layer
 // (d3d9_gles.cpp, shadowPassSkipped); kept in car_shadows.txt, or set with FO2_CAR_SHADOWS=0/1/2 until a choice is made.
 constexpr uint32_t portShadowCode = 4607870u;   // + 0 / 1 / 2
+extern "C" int fo2PortChoice(int entry);   // below
 static std::atomic<int> fo2ShadowState{-1};
 extern "C" int fo2ShadowMode() {
+    if (fo2PortChoice(5)) return 2;   // Potato mode: no car shadows
     int v = fo2ShadowState.load(std::memory_order_relaxed);
     if (v >= 0) return v;
     v = 1;
@@ -2082,8 +2091,46 @@ extern "C" int fo2ShadowMode() {
     return v;
 }
 
+// The port's newer menu entries share one scheme: 4608300 + 10 * entry + value (no palette index reaches these numbers),
+// each value kept in its own file beside the game and read again at once by the code that uses it.
+struct PortChoice { const char* file; const char* env; int def, count; std::atomic<int> value{-1}; };
+static PortChoice fo2Choices[] = {
+    {"vibration.txt", "FO2_VIBRATION", 2, 4},       // 0 vibration: off, low, normal, strong (host/main.cpp serviceRumble)
+    {"overlay.txt", "FO2_OVERLAY", 0, 5},           // 1 overlay: off, minimal, standard, full, extra (with the graph) (d3d9_gles.cpp drawFpsCounter)
+    {"overlay_style.txt", "FO2_OVERLAY_STYLE", 0, 2}, // 2 overlay style: classic (top left), modern (top centre)
+    {"videos.txt", "FO2_VIDEOS", 1, 2},             // 3 intro and menu videos: off, on (next launch)
+    {"dynamic_res.txt", "FO2_DYNAMIC_RES", 0, 2},   // 4 dynamic resolution: off, on (d3d9_gles.cpp)
+    {"potato.txt", "FO2_POTATO", 0, 2},             // 5 Potato mode: half-size textures, no car shadows, no particles
+    {"overlay_size.txt", "FO2_OVERLAY_SIZE", 1, 3},   // 6 overlay size: small, medium, large
+    {"overlay_bg.txt", "FO2_OVERLAY_BG", 2, 4},       // 7 overlay background: none, light, medium, dark
+};
+constexpr uint32_t portChoiceCode = 4608300u;
+extern "C" int fo2PortChoice(int entry) {
+    PortChoice& c = fo2Choices[entry];
+    int v = c.value.load(std::memory_order_relaxed);
+    if (v >= 0) return v;
+    v = c.def;
+    if (const char* e = std::getenv(c.env); e && e[0] >= '0' && e[0] < '0' + c.count) v = e[0] - '0';
+    if (FILE* f = std::fopen(c.file, "r")) { const int ch = std::fgetc(f); std::fclose(f); if (ch >= '0' && ch < '0' + c.count) v = ch - '0'; }
+    c.value.store(v, std::memory_order_relaxed);
+    return v;
+}
+extern "C" float fo2VibrationScale() { static constexpr float k[4] = {0.f, 0.35f, 0.65f, 1.f}; return k[fo2PortChoice(0)]; }
+extern "C" void d3d9ShowBindsCard(int on);   // d3d9_gles.cpp
 static bool fo2PortSetting() {
     const uint32_t code = g_eax;
+    if (code == 4608390u) { d3d9ShowBindsCard(1); g_eax = 34; return true; }   // PORT OPTIONS opened: the hotkeys card
+    if (code >= portChoiceCode && code < portChoiceCode + 10 * (sizeof fo2Choices / sizeof fo2Choices[0])) {
+        const int entry = int((code - portChoiceCode) / 10), v = int((code - portChoiceCode) % 10);
+        PortChoice& c = fo2Choices[entry];
+        if (v < c.count) {
+            c.value.store(v, std::memory_order_relaxed);
+            if (FILE* f = std::fopen(c.file, "w")) { std::fprintf(f, "%d\n", v); std::fclose(f); }
+            NFS_RUNTIME_LOG(ANDROID_LOG_INFO, "NFSU2", "[FO2] %s = %d (options menu)", c.file, v);
+        }
+        g_eax = 34;
+        return true;
+    }
     if (code >= portShadowCode && code <= portShadowCode + 2) {
         fo2ShadowState.store(int(code - portShadowCode), std::memory_order_relaxed);
         if (FILE* f = std::fopen("car_shadows.txt", "w")) { std::fprintf(f, "%u\n", code - portShadowCode); std::fclose(f); }
@@ -2103,9 +2150,19 @@ static bool fo2PortSetting() {
         g_eax = 34;   // a valid palette index for the unused return value
         return true;
     }
+    if (code == portScaleCode) {   // AUTO: full size from the next launch, scaled down at once when the GPU falls behind
+        if (FILE* f = std::fopen("render_scale.txt", "w")) { std::fprintf(f, "100\n"); std::fclose(f); }
+        fo2Choices[4].value.store(1, std::memory_order_relaxed);
+        if (FILE* f = std::fopen(fo2Choices[4].file, "w")) { std::fprintf(f, "1\n"); std::fclose(f); }
+        NFS_RUNTIME_LOG(ANDROID_LOG_INFO, "NFSU2", "[FO2] render scale AUTO: dynamic resolution on (options menu)");
+        g_eax = 34;
+        return true;
+    }
     for (unsigned pct : kPortScales) {
         if (code != portScaleCode + pct) continue;
         if (FILE* f = std::fopen("render_scale.txt", "w")) { std::fprintf(f, "%u\n", pct); std::fclose(f); }
+        fo2Choices[4].value.store(0, std::memory_order_relaxed);
+        if (FILE* f = std::fopen(fo2Choices[4].file, "w")) { std::fprintf(f, "0\n"); std::fclose(f); }
         NFS_RUNTIME_LOG(ANDROID_LOG_INFO, "NFSU2", "[FO2] render scale %u%% from the next launch (options menu)", pct);
         g_eax = 34;
         return true;
@@ -2135,21 +2192,28 @@ static std::string fo2OptionsMenuScript() {
     if (fo2ScalePct && fo2NativeW && fo2NativeH) {
         unsigned scaleIndex = 0;
         for (unsigned i = 0; i < 4; ++i) if (kPortScales[i] == fo2ScalePct) scaleIndex = i;
+        if (fo2PortChoice(4)) scaleIndex = 4;   // AUTO: dynamic resolution
         n += std::snprintf(head + n, sizeof head - n, "local portScale, portScales = %u, {", scaleIndex);
         for (unsigned pct : kPortScales)
             n += std::snprintf(head + n, sizeof head - n, " { %u, \"%u%%  %ux%u\" },", pct, pct,
                                std::max(320u, (fo2NativeW * pct / 100) & ~1u), std::max(240u, (fo2NativeH * pct / 100) & ~1u));
+        n += std::snprintf(head + n, sizeof head - n, " { 0, \"AUTO  75-100%%\" },");
         n += std::snprintf(head + n, sizeof head - n, " }\n");
     } else {
         n += std::snprintf(head + n, sizeof head - n, "local portScale, portScales = 0, nil\n");
     }
-    return head + std::string(R"lua(if PC and menu_options and options_game_pc and options_controller then
+    // the newer entries (fo2Choices): their values, and whether the pad can rumble (no Vibration entry otherwise)
+    char more[192];
+    std::snprintf(more, sizeof more, "local portChoice, portRumble, portKeepSettings = { %d, %d, %d, %d, %d, %d, %d, %d }, %s, %s\n", fo2PortChoice(0), fo2PortChoice(1), fo2PortChoice(2),
+                  fo2PortChoice(3), fo2PortChoice(4), fo2PortChoice(5), fo2PortChoice(6), fo2PortChoice(7), inputPadRumble.load(std::memory_order_relaxed) ? "true" : "false",
+                  [] { const char* e = std::getenv("FO2_KEEP_SETTINGS"); return e && e[0] == '1'; }() ? "true" : "false");
+    return head + std::string(more) + std::string(R"lua(if PC and menu_options and options_game_pc and options_controller then
   local W = ConvertToWString
   local caps = { 30, 60, 90, 120 }
   local capItem = { title=W("FRAME RATE LIMIT"), type=TYPE_VALUE, category="", setting="",
     data = { W("30 FPS"), W("60 FPS"), W("90 FPS"), W("120 FPS") } }
-  local swapItem = { title=W("FACE BUTTONS"), type=TYPE_VALUE, category="", setting="",
-    data = { W("Standard"), W("Swapped (A/B, X/Y)") } }
+  local swapItem = { title=W("A/B X/Y (SELECT+L1)"), type=TYPE_VALUE, category="", setting="",
+    data = { W("Standard"), W("Swapped") } }
   table.insert(options_game_pc, 7, capItem)
   local shadowItem = { title=W("CAR SHADOWS"), type=TYPE_VALUE, category="", setting="",
     data = { W("Full"), W("Half"), W("None") } }
@@ -2166,7 +2230,40 @@ static std::string fo2OptionsMenuScript() {
     menusItem = { title=W("MENUS"), type=TYPE_VALUE, category="", setting="", data = { W("Full screen"), W("4:3") } }
     table.insert(options_game_pc, 7, menusItem)
   end
-  table.insert(options_controller, swapItem)
+  -- the newer entries: 4608300 + 10 * entry + value (guest_runtime.cpp fo2Choices)
+  local function choice(entry, title, names)
+    local data = {}
+    for i, n in ipairs(names) do data[i] = W(n) end
+    return { title=W(title), type=TYPE_VALUE, category="", setting="", data=data, entry=entry }
+  end
+  local overlayItem = choice(1, "OVERLAY", { "Off", "Minimal", "Standard", "Full", "Extra (graph)" })
+  -- style and size in one entry (the GUI's room): Classic or Modern, each small, medium or large
+  local overlayPosItem = { title=W("OVERLAY STYLE"), type=TYPE_VALUE, category="", setting="",
+    data = { W("Classic, small"), W("Classic, medium"), W("Classic, large"), W("Modern, small"), W("Modern, medium"), W("Modern, large") } }
+  local overlayBgItem = choice(7, "OVERLAY BACKGROUND", { "None", "Light", "Medium", "Dark" })
+  local potatoItem = choice(5, "POTATO MODE", { "Off", "On" })
+  local videosItem = choice(3, "VIDEOS (RESTART)", { "Off", "On" })
+  -- their own page, "PORT OPTIONS", after the others. The GUI holds about 256 windows and each entry takes several (more
+  -- crash the game): the face buttons move here from the controller page, and the texture quality and view distance
+  -- entries go (the launcher sets both to their minimum at every launch anyway; not with FO2_KEEP_SETTINGS=1).
+  -- Dynamic resolution is the render scale's AUTO value; vibration follows the game's own Force feedback entries.
+  local portPage = { overlayItem, overlayPosItem, overlayBgItem, swapItem, potatoItem, videosItem }
+  if not portKeepSettings then
+    for i = table.getn(options_game_pc), 1, -1 do
+      local s = options_game_pc[i].setting
+      if s == "TextureQuality" or s == "Visibility" then table.remove(options_game_pc, i) end
+    end
+  end
+  local create = menu_options.create
+  function menu_options.create(self)
+    create(self)
+    if options and set_focus and self.defaultitems then
+      options[5] = portPage
+      table.insert(self.defaultitems, MENUITEM(W("PORT OPTIONS"), function() GetPaletteColor(4608390); set_focus(5) end, ICON(self, "icon_game_options")))
+      self.items = self.defaultitems
+    end
+  end
+  local choiceItems = { overlayItem, overlayBgItem, potatoItem, videosItem }
   local function bind(item, get, set)
     local o = item.frame and item.frame.value
     if not o then return end
@@ -2185,6 +2282,14 @@ static std::string fo2OptionsMenuScript() {
     bind(swapItem, function() return portSwap end, function(v) portSwap = v; GetPaletteColor(4607890 + v) end)
     if menusItem then
       bind(menusItem, function() return portMenus end, function(v) portMenus = v; GetPaletteColor(4607895 + 1 - v) end)
+    end
+    bind(overlayPosItem, function() return portChoice[3] * 3 + portChoice[7] end,
+      function(v) portChoice[3] = math.floor(v / 3); portChoice[7] = v - math.floor(v / 3) * 3; GetPaletteColor(4608320 + portChoice[3]); GetPaletteColor(4608360 + portChoice[7]) end)
+    for _, it in pairs(choiceItems) do
+      if it then
+        local e = it.entry
+        bind(it, function() return portChoice[e + 1] end, function(v) portChoice[e + 1] = v; GetPaletteColor(4608300 + 10 * e + v) end)
+      end
     end
   end
 end
@@ -2424,10 +2529,11 @@ extern "C" void recomp_hook(uint32_t va){
     // 0x451386: the game has just set its video system's "on" flag (0x8DA61C, read only by the AVI player
     // 0x4C8F00). The videos (menu backgrounds, attract demos) are decoded by the system's FFmpeg
     // (native/fo2_video.c); without it the flag is cleared and every video takes the player's own "no video" path.
-    // FO2_VIDEOS=0 / 1 forces them off / on.
+    // Options menu "Videos" (videos.txt, or FO2_VIDEOS=0 / 1 before a choice) turns them off; FO2_VIDEOS=1 forces them on.
     else if(va==0x00451386u){
         const char* e=std::getenv("FO2_VIDEOS");
-        if(!(e?e[0]=='1':fo2_video_available()!=0))write32(0x8DA61Cu,0);
+        const bool on=fo2PortChoice(3)!=0&&((e&&e[0]=='1')||fo2_video_available()!=0);
+        if(!on)write32(0x8DA61Cu,0);
     }
     else if(va==0x0041A7F0u)fo2EngineSoundGuard();
     else if(va==0x005519B0u)fo2WidenFrustum();
@@ -2510,6 +2616,10 @@ void setGuestPadConnected(bool connected){
     if(connected!=inputPadConnected)NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Gamepad %s",connected?"connected":"disconnected");
     inputPadConnected=connected;if(!connected)inputPad=InputPad{};
 }
+// Force feedback: whether the host's controller can rumble (the pad then reports force feedback), and the strength the
+// game's playing effects ask for now, 0..65535 (guest_input.inc ffLevelLocked)
+void setGuestPadRumble(bool supported){inputPadRumble.store(supported,std::memory_order_relaxed);NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Gamepad rumble: %s",supported?"yes (force feedback reported)":"no");}
+uint16_t guestRumbleLevel(){std::lock_guard<std::mutex> lock(inputMutex);return ffLevelLocked();}
 bool guestGamepadInUse(){return inputPadAcquired.load()>0;}
 void setGuestDisplaySize(unsigned width,unsigned height){displayWidth=width;displayHeight=height;}
 void setGuestResolution(unsigned width,unsigned height){
@@ -2621,6 +2731,9 @@ extern "C" void nfsInstallCrashHandler(){
 extern "C" uint32_t getD3D9PresentCount();
 static void d3dDispatchFromCallVa(){
     const uint32_t token=nfs_icall_va;
+#if defined(FO2_CALL_STATS)
+    ++g_genericCalls[((token-0x7e000000u)/16)&4095];
+#endif
     // NFSU2_D3D_GENERIC_STATS=1: which methods still take this generic path (logged every 600 frames)
     static const bool genericStats=std::getenv("NFSU2_D3D_GENERIC_STATS")!=nullptr;
     if(__builtin_expect(genericStats,0)){
@@ -2649,7 +2762,25 @@ extern "C" int nfsD3dReplay(uint32_t token,const uint32_t* args){
 // calls made while the effect memo captures (nfs_fx_cap_depth), take the generic path.
 extern "C" int nfsD3dShortcutsEnabled();
 extern "C" int nfsD3dDeviceCallShortcut(uint32_t method,const uint32_t* args,uint32_t* count);
+#if defined(FO2_CALL_STATS)
+extern "C" { uint64_t g_shortcutCalls[128],g_refCalls[16],g_genericCalls[4096]; }
+extern "C" void fo2CallStatsFrame(){
+    static uint32_t frames=0;if(++frames%300)return;
+    std::vector<std::pair<uint64_t,std::string>> rows;
+    for(int m=0;m<128;++m)if(g_shortcutCalls[m])rows.push_back({g_shortcutCalls[m],"dev"+std::to_string(m)});
+    for(int k=0;k<16;++k)if(g_refCalls[k])rows.push_back({g_refCalls[k],"ref k"+std::to_string(k/2)+(k&1?"rel":"add")});
+    for(int t=0;t<4096;++t)if(g_genericCalls[t])rows.push_back({g_genericCalls[t],"gen k"+std::to_string(t/256)+"m"+std::to_string(t%256)});
+    std::sort(rows.rbegin(),rows.rend());uint64_t total=0;for(auto& r:rows)total+=r.first;
+    std::string line="[FO2 CALLS] per frame "+std::to_string(total/300)+":";
+    for(size_t i=0;i<rows.size()&&i<24;++i)line+=" "+rows[i].second+"="+std::to_string(rows[i].first/300);
+    NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"FO2","%s",line.c_str());
+    std::memset(g_shortcutCalls,0,sizeof g_shortcutCalls);std::memset(g_refCalls,0,sizeof g_refCalls);std::memset(g_genericCalls,0,sizeof g_genericCalls);
+}
+#endif
 template<uint32_t Method>void d3dDeviceCallShortcut(){
+#if defined(FO2_CALL_STATS)
+    ++g_shortcutCalls[Method];
+#endif
     uint32_t count=0;const auto args=static_cast<const uint32_t*>(ptr(g_esp+4,36));
     if(nfsD3dDeviceCallShortcut(Method,args,&count)){
         if(__builtin_expect(nfs_fx_cap_depth!=0,0))nfs_fx_capture(nfs_icall_va,args,count,1);   // as the generic path
@@ -2662,10 +2793,21 @@ template<std::size_t... Method>constexpr std::array<recomp_func_t,sizeof...(Meth
 // AddRef (1) / Release (2) of textures, cube textures, vertex and index buffers (kinds 3, 4, 6, 7).
 extern "C" int nfsD3dReferenceShortcut(uint32_t kind,uint32_t method,const uint32_t* args,uint32_t* result);
 template<uint32_t Kind,uint32_t Method>void d3dReferenceShortcut(){
+#if defined(FO2_CALL_STATS)
+    ++g_refCalls[Kind*2+Method-1];
+#endif
     uint32_t result=0;const auto args=static_cast<const uint32_t*>(ptr(g_esp+4,36));
     if(nfsD3dReferenceShortcut(Kind,Method,args,&result)){
         if(__builtin_expect(nfs_fx_cap_depth!=0,0))nfs_fx_capture(nfs_icall_va,args,1,1);   // as the generic path
         qpcStreak=0;g_eax=result;g_esp+=8;return;}
+    d3dDispatchFromCallVa();
+}
+extern "C" int nfsD3dStateBlockShortcut(uint32_t method,const uint32_t* args);
+template<uint32_t Method>void d3dStateBlockShortcut(){
+    const auto args=static_cast<const uint32_t*>(ptr(g_esp+4,4));
+    if(nfsD3dStateBlockShortcut(Method,args)){
+        if(__builtin_expect(nfs_fx_cap_depth!=0,0))nfs_fx_capture(nfs_icall_va,args,1,1);   // as the generic path
+        qpcStreak=0;g_eax=0;g_esp+=8;return;}
     d3dDispatchFromCallVa();
 }
 recomp_func_t referenceShortcut(uint32_t kind,uint32_t method){
@@ -2687,6 +2829,7 @@ extern "C" recomp_func_t recomp_lookup_cacheable(uint32_t va){
         const uint32_t kind=(va-0x7e000000u)/4096,method=((va-0x7e000000u)%4096)/16;
         if(kind==2&&method<deviceMethodCount&&nfsD3dShortcutsEnabled())return deviceCallShortcuts[method];
         if((method==1||method==2)&&nfsD3dShortcutsEnabled())if(recomp_func_t shortcut=referenceShortcut(kind,method))return shortcut;
+        if(kind==11&&(method==4||method==5)&&nfsD3dShortcutsEnabled())return method==4?d3dStateBlockShortcut<4>:d3dStateBlockShortcut<5>;
 #endif
         return d3dDispatchFromCallVa;
     }

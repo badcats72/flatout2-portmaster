@@ -763,3 +763,41 @@ thread 24.6 -> 10.4 ms a frame); the game thread is the limit after that. FO2_GL
 Every GL call must go through the wrappers: the frame counters' `#define glClear(m) (..., ::glClear(m))` called the
 driver directly from the render thread (no context there: nothing happened), so no target was ever cleared (black
 ground and cars, from the never-cleared car shadow textures). Calls through driver pointers use GLD_CALLPTR.
+
+**Game thread, December 2026 pass (RG34XX-SP, Knulli).** Bench: the City start grid (static scene; the game thread's
+time follows the object count, ~9.6 us an object, so runs are compared at equal counts; driving races are too noisy).
+Kept (about -0.7 ms, -4%, of game thread at equal counts): `scripts/addr64.pl` run on a copy of the lift (after lw.ps1)
+rewrites "register + constant up to 0xFFFF" guest accesses as MEM*K/ADDRK (arm64_guest.h), which add the constant in
+64 bits so base + register is shared and the constant becomes the load's offset (three instructions an access before);
+a per-call back-edge counter (l_be) instead of the global g_backedges; a shortcut for state block Capture/Apply; pass
+replays sending state sets straight to queueDeviceCall; handle caches cleared per retired handle (forgetCachedHandle)
+instead of on every retirement; shadow entries kept across retirements that do not name them (shadowKeepEpoch); a log
+of retired handles so pass recordings check only those (retiredSince). Not kept: a game-thread mirror of D3DX's state
+blocks with lazy restores (correct, render thread -1 to -2 ms, game thread unchanged; work/exp-stateblock), dropping
+the effects' state saving (FO2_FX_NOSAVE: -1.5 ms but the restores reset texture addressing and filtering that later
+draws need), the CPU at 1512 MHz to spare the GPU's thermal budget (slower even when hot).
+
+**2.6.0: quality of life (December 2026, RG34XX-SP Knulli).**
+- **Options menu room.** The game's GUI holds about 256 windows and crashes beyond (guest null read at 0x106, the window
+  index in ecx: 0x105, 0x109); an options entry takes several. Six entries more than 2.5.0 crash. So: a fifth Options page,
+  PORT OPTIONS (menu_options.create wrapped, options[5]), with six entries; Face buttons moved there from the controller
+  page; Texture quality and View distance taken out of Game options (the launcher forces both to their minimum at every
+  launch; kept with FO2_KEEP_SETTINGS=1); style and size of the overlay in one entry. Choices: fo2Choices in
+  guest_runtime.cpp, palette codes 4608300 + 10 x entry + value, each in its own .txt beside the game.
+- **Overlay** (d3d9_gles.cpp drawFpsCounter): levels Minimal / Standard / Full / Extra (graph), styles Classic (top left,
+  monospaced columns, outlined text) and Modern (top centre panel), three sizes, four background opacities. The hotkey
+  (Select + R3, L2 + R2) hides whatever is shown, or brings up the full one. GPU load is read where the driver gives it
+  (none on Knulli's Mali blob: the clock is shown instead). The battery's "temp" is a fixed 30.0 C on the RG34XX-SP: not shown.
+- **Force feedback** (guest_input.inc, kind 5 = IDirectInputEffect): reported only when the SDL controller can rumble. The
+  game makes a constant force (steering load, 200-600, up to 10000 on impacts), a spring and a damper. Rumble = 12% of the
+  constant force plus a jolt on each sudden change (> 600), fading in 120 ms; conditions give nothing (host/main.cpp
+  serviceRumble, refreshed every 30-100 ms, 250 ms requests).
+- **Dynamic resolution** (Render scale AUTO): the frame is drawn into the bottom-left g_dynScale share of the back buffer
+  (viewports, scissors, clears, back-buffer copies and overlays scaled) and the presenter stretches it; 75-100% in 5%
+  steps from the presenter's GPU wait. Potato mode fixes the share at 75%, samples mipmapped textures from level 1
+  (GL_TEXTURE_MIN_LOD 1, ES 3) and turns off car shadows and the particle strips.
+- **Sound** (guest_audio.inc): FO2_AUDIO_GAIN below 1 with a soft knee above 0.75 (launcher: 0.8 under ZyperOS, whose
+  output crackled on full-scale peaks; FMOD mixes into 16 bits, so the peaks are already at most 1.0).
+- Shader hitches: none in races (the program binary cache loads them; only ~21 links at a race's start).
+- Bench, City, uncapped (FO2_CAP=0, FO2_SWAP_INTERVAL=0; Knulli still syncs to 60 Hz): Potato, Normal (90%, Half
+  shadows) and Max (100%, Full) all average 53-58 FPS, game thread 14-16 ms, GPU at 696 MHz: the processor is the limit here.

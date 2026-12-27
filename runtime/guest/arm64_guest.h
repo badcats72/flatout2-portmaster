@@ -10,7 +10,18 @@
 #ifdef NFS_FIXED_GUEST_BASE
 #undef ADDR
 #define ADDR(va) ((uintptr_t)(uint32_t)(va) + (uintptr_t)(NFS_FIXED_GUEST_BASE))
+// "register + small constant" accesses rewritten by scripts/addr64.pl: the constant is added in 64 bits, so base +
+// register is shared by every access through that register and the constant becomes the load's immediate offset.
+#define ADDRK(r, k) ((uintptr_t)(NFS_FIXED_GUEST_BASE) + (uintptr_t)(uint32_t)(r) + (uintptr_t)(int64_t)(int32_t)(k))
+#else
+#define ADDRK(r, k) ADDR((uint32_t)(r) + (uint32_t)(k))
 #endif
+#define MEM8K(r, k)  (*(RECOMP_MEM_QUAL uint8_t        *)ADDRK(r, k))
+#define MEM16K(r, k) (*(RECOMP_MEM_QUAL recomp_u16_una *)ADDRK(r, k))
+#define MEM32K(r, k) (*(RECOMP_MEM_QUAL recomp_u32_una *)ADDRK(r, k))
+#define MEM64K(r, k) (*(RECOMP_MEM_QUAL recomp_u64_una *)ADDRK(r, k))
+#define MEMFK(r, k)  (*(RECOMP_MEM_QUAL recomp_f32_una *)ADDRK(r, k))
+#define MEMDK(r, k)  (*(RECOMP_MEM_QUAL recomp_f64_una *)ADDRK(r, k))
 // The PC's six-resolution selector cannot describe Android display sizes.
 // Intercept its entry for direct calls as well as dispatch calls; no x86 patch.
 extern int nfs_android_resolution(void);
@@ -245,7 +256,7 @@ static inline __attribute__((always_inline)) uint64_t nfs_dbits(double v) { uint
 #define RECOMP_REGS_LOCALS uint32_t l_eax = g_eax, l_ecx = g_ecx, l_edx = g_edx, l_ebx = g_ebx, l_esp = g_esp, l_esi = g_esi, l_edi = g_edi, l_ebp = g_ebp; \
     int l_fp_sp = g_cpu.fp_sp, l_fp_top = g_cpu.fp_top; uint16_t l_fpu_cw = g_cpu.fpu_cw; \
     double *const l_stw = g_cpu.st_win; int64_t *const l_sti = g_cpu.st_i64_win; \
-    NFS_LW_T l_lw[NFS_LWB + 8]; int64_t l_lwi[NFS_LWB + 8]; double l_lws[8]; int64_t l_lwis[8]; int l_g0 = 0, l_lwdelta = 0;
+    NFS_LW_T l_lw[NFS_LWB + 8]; int64_t l_lwi[NFS_LWB + 8]; double l_lws[8]; int64_t l_lwis[8]; int l_g0 = 0, l_lwdelta = 0; uint32_t l_be = 0;
 #undef RECOMP_ENTER
 // l_lwk: caller entries the function may read or change (8), or 0 when the analysis proved it never goes below
 // its entry depth (most functions): then nothing is copied in at entry nor compared at calls and returns.
@@ -361,11 +372,14 @@ void nfs_lw_mismatch(uint32_t va, int expected, int actual);
     else if (_va == RECOMP_RETADDR) { } \
     else { RECOMP_MISS("ITAIL", _va); } \
 } while(0)
-// back edges: the yield hook never changes this thread's x87 state; the stack stays local
+// back edges: the yield hook never changes this thread's x87 state; the stack stays local.
+// The count is per function call (l_be, a register) rather than the global g_backedges: its load, add and store on
+// every loop iteration were a few percent of the game thread. Long loops still reach the hook; short ones leave
+// pausing, stopping and time slicing to the imports, which all check them (lookupImportLocked).
 #undef RECOMP_BACKEDGE
 #define RECOMP_BACKEDGE() do { \
-    if (++g_backedges >= RECOMP_YIELD_EVERY && recomp_yield_hook) { \
-        g_backedges = 0; \
+    if (__builtin_expect(++l_be >= RECOMP_YIELD_EVERY, 0) && recomp_yield_hook) { \
+        l_be = 0; \
         if (l_lwon) { NFS_REGS_OUT_INT(); g_cpu.fp_sp = l_g0 + (l_fp_sp - NFS_LWB); recomp_yield_hook(); NFS_REGS_IN_INT(); } \
         else { RECOMP_REGS_OUT(); recomp_yield_hook(); RECOMP_REGS_IN(); } \
     } } while (0)

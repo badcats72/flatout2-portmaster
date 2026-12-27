@@ -23,6 +23,7 @@
 #include <pthread.h>
 extern "C" void d3d9NoteGameThread();
 
+extern "C" int fo2PortChoice(int entry);   // guest_runtime.cpp: options menu choices (5: Potato mode)
 namespace rt {
 enum Op:uint16_t {OpDevice,OpAddRef,OpRelease,OpStateBlock,OpSync,OpFunction,OpRefDelta,OpBufferUpdate,OpTexUpload,OpInstancedDraw,OpSurfaceUpload};
 struct SyncSlot {uint32_t token=0;const uint32_t* args=nullptr;uint32_t count=0;uint32_t result=0;std::exception_ptr error;std::function<void()> fn;std::atomic<bool> done{false};};
@@ -469,29 +470,59 @@ void stop(){
 // come from guest threads holding the machine, one at a time.
 constexpr uint32_t handleCacheSlots=2048;
 inline uint32_t handleCacheSlot(uint32_t address){return (address*0x9E3779B1u)>>21;}   // top 11 bits
+// A retired handle clears its own slot in every cache (forgetCachedHandle, from retireGuestObject), so the caches
+// outlive the retirements a race frame makes (dozens) instead of missing on every handle after each one.
+// FO2_TARGETED_RETIRE=0: the caches follow handlesRetiredEpoch as before.
+static bool targetedRetire(){static const bool on=[]{const char* e=std::getenv("FO2_TARGETED_RETIRE");return !(e&&e[0]=='0');}();return on;}
+inline uint64_t handleCacheEpoch(){return targetedRetire()?0:handlesRetiredEpoch.load(std::memory_order_acquire);}
+struct NativeCacheEntry {uint32_t address;uint64_t epoch;void* native;};
+std::vector<NativeCacheEntry*> nativeCaches;
 template<class T>T* cachedNative(uint32_t address){
     if(!address)return nullptr;
-    struct Entry{uint32_t address;uint64_t epoch;void* native;};
+    using Entry=NativeCacheEntry;
     static Entry cache[handleCacheSlots];
+    static const bool registered=(nativeCaches.push_back(cache),true);(void)registered;
     Entry& e=cache[handleCacheSlot(address)];
-    const uint64_t curEpoch=handlesRetiredEpoch.load(std::memory_order_acquire);
+    const uint64_t curEpoch=handleCacheEpoch();
     if(e.address==address&&e.epoch==curEpoch)return static_cast<T*>(e.native);
     T* native=nativeObject<T>(address);
     if(native)e={address,curEpoch,native};
     return native;
 }
 // Same for the Object records (AddRef/Release of textures: thousands per frame).
+struct ObjectCacheEntry {uint32_t address;uint64_t epoch;Object* object;};
+ObjectCacheEntry objectCache[handleCacheSlots];
 Object* cachedObject(uint32_t address){
     if(!address)return nullptr;
-    struct Entry{uint32_t address;uint64_t epoch;Object* object;};
-    static Entry cache[handleCacheSlots];
-    Entry& e=cache[handleCacheSlot(address)];
-    const uint64_t curEpoch=handlesRetiredEpoch.load(std::memory_order_acquire);
+    using Entry=ObjectCacheEntry;
+    Entry& e=objectCache[handleCacheSlot(address)];
+    const uint64_t curEpoch=handleCacheEpoch();
     if(e.address==address&&e.epoch==curEpoch)return e.object;
     std::lock_guard<std::recursive_mutex> lock(objectsMutex);
     auto found=objects.find(address);Object* o=found==objects.end()?nullptr:&found->second;
     if(o)e={address,curEpoch,o};
     return o;
+}
+// The last handles retired, by the epoch each retirement reached (retireGuestObject): a recording made at epoch E is
+// still valid if none of its objects is among the retirements after E, without looking every object up again.
+constexpr uint32_t retireLogSize=4096;
+struct RetireEntry {uint64_t epoch;uint32_t handle;};
+RetireEntry retireLog[retireLogSize];
+void noteRetired(uint32_t address){const uint64_t e=handlesRetiredEpoch.load(std::memory_order_acquire);retireLog[e%retireLogSize]={e,address};}
+// 1: none of objs retired since epoch 'since'; 0: one was; -1: the log does not reach back that far
+int retiredSince(uint64_t since,const std::vector<std::pair<uint32_t,IUnknown*>>& objs){
+    const uint64_t now=handlesRetiredEpoch.load(std::memory_order_acquire);
+    if(now-since>=retireLogSize)return -1;
+    for(uint64_t e=since+1;e<=now;++e){
+        const RetireEntry& r=retireLog[e%retireLogSize];if(r.epoch!=e)return -1;
+        for(const auto& o:objs)if(o.first==r.handle)return 0;
+    }
+    return 1;
+}
+void forgetCachedHandle(uint32_t address){
+    const uint32_t slot=handleCacheSlot(address);
+    if(objectCache[slot].address==address)objectCache[slot]={};
+    for(NativeCacheEntry* c:nativeCaches)if(c[slot].address==address)c[slot]={};
 }
 // Dynamic vertex/index buffers: Lock/Unlock without waiting for the render thread. Each dynamic buffer gets a
 // permanent guest-memory copy (filled once from the native buffer); Lock returns a pointer into it, Unlock
@@ -820,6 +851,21 @@ bool createTextureAsync(IUnknown* deviceObject,const uint32_t* args,uint32_t* co
 }
 // The game's device (one): its guest handle and native object, valid while handlesRetiredEpoch is unchanged.
 uint32_t deviceHandle=0;IUnknown* deviceNative=nullptr;uint64_t deviceHandleEpoch=~0ull;
+// A wrapper retired on this thread (asynchronous final Release) bumps handlesRetiredEpoch, which made every handle in
+// the shadow unknown (textures, shaders, streams...) and sent the device shortcuts back to the generic path, dozens of
+// times a frame. Only entries naming a retired handle need forgetting: the others move to the new epoch.
+// FO2_SHADOW_RETIRE=0: as before.
+void shadowKeepEpoch(uint64_t before,uint32_t gone1,uint32_t gone2){
+    static const bool on=[]{const char* e=std::getenv("FO2_SHADOW_RETIRE");return !(e&&e[0]=='0');}();
+    if(!on||!shadow)return;
+    const uint64_t now=handlesRetiredEpoch.load(std::memory_order_acquire);
+    Shadow& s=*shadow;
+    auto keep=[&](bool& valid,uint64_t& e,uint32_t h){if(!valid||e!=before)return;if(h==gone1||(gone2&&h==gone2))valid=false;else e=now;};
+    for(int t=0;t<16;++t)keep(s.texValid[t],s.texEpoch[t],s.tex[t]);
+    keep(s.vsValid,s.vsE,s.vs);keep(s.psValid,s.psE,s.ps);keep(s.declValid,s.declE,s.decl);keep(s.ibValid,s.ibE,s.ib);
+    for(int i=0;i<4;++i)keep(s.sbValid[i],s.sbE[i],s.sb[i][0]);
+    if(deviceHandleEpoch==before&&deviceHandle!=gone1&&deviceHandle!=gone2)deviceHandleEpoch=now;
+}
 // ---- Render target and depth surface queries without waiting (FlatOut 2) ----
 // A race frame asks GetRenderTarget ~2x and GetDepthStencilSurface ~1x (its post effects), each a synchronous call
 // that waited for the render thread to finish the queued frame (~4.5 ms each). The surfaces bound are known on
@@ -877,7 +923,7 @@ __attribute__((always_inline)) inline bool queueDeviceCall(uint32_t method,const
     else if(method==83||method==84)streamBind[0][0]=0;   // a UP draw unsets stream 0
     else if(method==81){
         static const bool sparks=[]{const char* e=std::getenv("FO2_SPARKS");return !(e&&e[0]=='0');}();
-        if(!sparks&&particleStrip(args[1],vertexCount(static_cast<D3DPRIMITIVETYPE>(args[1]),args[3]))){*count=4;return true;}
+        if((!sparks||fo2PortChoice(5))&&particleStrip(args[1],vertexCount(static_cast<D3DPRIMITIVETYPE>(args[1]),args[3]))){*count=4;return true;}   // also in Potato mode
     }
     if(filterState(method,args,count)){++filtered;return true;}
     Cmd c{};c.op=OpDevice;c.method=static_cast<uint16_t>(method);c.obj=device;
@@ -1066,6 +1112,7 @@ bool tryDeferImpl(uint32_t kind,uint32_t method,const uint32_t* args,uint32_t* c
             if(o.references!=1||!kindOk||o.children||!asyncBuffersOn())return false;
             flushRefDeltas();                       // o may have a pending count change (refDirty points at it)
             IUnknown* native=o.native;const uint32_t parent=o.parent;
+            const uint64_t epochBefore=handlesRetiredEpoch.load(std::memory_order_acquire);
             if(kind==5)plainSurfaces.erase(args[0]);
             retireGuestObject(args[0]);             // erases o and its buffer shadow; bumps handlesRetiredEpoch
             Cmd c{};c.op=OpRelease;c.obj=native;push(c);
@@ -1074,6 +1121,7 @@ bool tryDeferImpl(uint32_t kind,uint32_t method,const uint32_t* args,uint32_t* c
                 auto owner=objects.find(parent);
                 if(owner!=objects.end()&&!--owner->second.children&&!owner->second.references)retireGuestObject(parent);
             }
+            shadowKeepEpoch(epochBefore,args[0],parent);
             *count=1;*result=0;++statAsyncReleases;return true;
         }
         if(!o.refQueued){o.refQueued=true;refDirty.push_back(&o);}
@@ -1263,6 +1311,11 @@ PassRec* passRecTake(){
 int passRecReplay(PassRec* r){
     const uint64_t curEpoch=handlesRetiredEpoch.load(std::memory_order_acquire);
     if(r->epoch!=curEpoch){
+        const int k=retiredSince(r->epoch,r->objs);
+        if(k==0)return 0;
+        if(k==1)r->epoch=curEpoch;
+    }
+    if(r->epoch!=curEpoch){
         std::lock_guard<std::recursive_mutex> lock(objectsMutex);
         for(const auto& o:r->objs){auto f=objects.find(o.first);if(f==objects.end()||f->second.native!=o.second)return 0;}
         r->epoch=curEpoch;
@@ -1276,7 +1329,13 @@ int passRecReplay(PassRec* r){
     for(const CapRec& c:r->recs){
         uint32_t a[12]={};for(int i=0;i<9;++i)a[i]=c.a[i];
         for(int k=0;k<2;++k)if(c.arg[k]<9&&c.len[k])a[c.arg[k]]=passScratch+c.off[k];
-        uint32_t count=0,result=0;if(!tryDefer(c.kind,c.method,a,&count,&result))return -1;
+        uint32_t count=0,result=0;
+        // state sets (most of a pass) go straight to queueDeviceCall when nothing records or watches the calls
+        if(c.kind==2&&!passMode&&!hudRecording&&!capActive&&deviceNative&&a[0]==deviceHandle&&deviceHandleEpoch==curEpoch&&
+           (c.method==57||c.method==69||c.method==67||c.method==65||c.method==92||c.method==107||c.method==94||c.method==109||
+            c.method==87||c.method==89||c.method==100||c.method==104)){
+            if(!queueDeviceCall(c.method,a,&count,deviceNative))return -1;continue;}
+        if(!tryDefer(c.kind,c.method,a,&count,&result))return -1;
     }
     return 1;
 }
@@ -1387,4 +1446,13 @@ extern "C" int nfsD3dCall(uint32_t kind,uint32_t method,const uint32_t* args){
 extern "C" void nfsHudRecordBegin(){if(rt::enabled)rt::hudRecordBegin();}
 extern "C" void nfsHudRecordEnd(){rt::hudRecordEnd();}
 extern "C" int nfsHudReplay(){return rt::enabled&&rt::hudReplay()?1:0;}
+#endif
+#if defined(NFS_R36S)
+// State block Capture / Apply from the lifted code (D3DX effects: ~780 of each a race frame), without the generic
+// dispatch (guest_runtime.cpp d3dStateBlockShortcut): queued as tryDefer queues them; 0 = take the generic path.
+extern "C" int nfsD3dStateBlockShortcut(uint32_t method,const uint32_t* args){
+    if(!rt::enabled)return 0;
+    uint32_t a[12]={args[0]};uint32_t count=0,result=0;
+    return rt::tryDefer(11,method,a,&count,&result)?1:0;
+}
 #endif
